@@ -93,11 +93,13 @@ Auto-initialized on first startup in `data/seatflow.db` (ignored by Git). Existi
    - `id` (PK), `booking_id` (FK → `bookings.id`), `seat_id` (`UNIQUE`, FK → `seats.id`), `price`
    - The `UNIQUE(seat_id)` constraint guarantees at the database engine level that no seat can ever belong to two bookings even if application logic were bypassed.
 4. **`hold_records`** *(hold lifecycle tracking)*
-   - `hold_token` (PK), `customer_token`, `expires_at`, `status` (`ACTIVE`/`EXPIRED`/`CANCELLED`/`COMPLETED`), `created_at`
-   - Enables deterministic **`HTTP 410 Gone`** (expired/cancelled hold) vs **`HTTP 404 Not Found`** (unknown hold) responses even after background cleanup runs.
+   - `hold_token` (PK), `customer_token`, `expires_at`, `status` (`ACTIVE`/`PAYING`/`EXPIRED`/`CANCELLED`/`COMPLETED`), `payment_started_at`, `created_at`
+   - Enables deterministic **`HTTP 410 Gone`** (expired/cancelled hold) vs **`HTTP 404 Not Found`** (unknown hold) responses even after background cleanup runs, and protects in-flight checkouts (`PAYING`) during a 30-second grace window.
 5. **`activity_logs`** *(transactional audit feed)*
-   - `id` (PK), `event_type` (`CHECK IN ('HOLD_CREATED','HOLD_CANCELLED','HOLD_EXPIRED','BOOKING_CONFIRMED','PAYMENT_DEMO_COMPLETED')`), `message`, `reference_token`, `customer_label` (masked suffix), `created_at`
+   - `id` (PK), `event_type` (`CHECK IN ('HOLD_CREATED','HOLD_CANCELLED','HOLD_EXPIRED','BOOKING_CONFIRMED','PAYMENT_DEMO_COMPLETED','CHECKOUT_EXPIRED_REJECTED')`), `message`, `reference_token`, `customer_label` (masked suffix), `created_at`
    - Index: `idx_activity_logs_created_at`
+
+*(Existing SQLite databases are safely migrated in-place by `_migrate_schema_if_needed()` on startup without losing booking rows.)*
 
 ### Transaction Guarantees
 
@@ -115,7 +117,7 @@ Auto-initialized on first startup in `data/seatflow.db` (ignored by Git). Existi
 | --- | --- | --- | --- |
 | `GET` | `/api/health` | Application health, DB status, total seats, hold TTL | `200` |
 | `GET` | `/api/seats` | Full seating map, event metadata, section metadata, live summary | `200` |
-| `POST` | `/api/holds` | Atomically hold `seat_ids` for `customer_token` (120s UTC TTL) | `201`, `400`, `404`, `409` |
+| `POST` | `/api/holds` | Atomically hold `seat_ids` for `customer_token` (120s UTC TTL; 1 active hold/customer; rate limited 20/10s per customer & per IP) | `201`, `400`, `404`, `409`, `429` |
 | `GET` | `/api/holds/current` | Retrieve active hold for the current customer (reconnect recovery) | `200`, `400` |
 | `POST` | `/api/holds/cancel` | Cancel active hold (owner only) and release seats immediately | `200`, `400`, `404`, `409` |
 | `POST` | `/api/checkout` | Confirm active hold → `PAID` demo booking (idempotent) | `201`, `200` (replay), `400`, `404`, `409`, `410` |
@@ -228,14 +230,33 @@ Optional environment variables:
 
 ---
 
+### Payment Safety (`PAYING` State & Refund/Void Path)
+
+To prevent a customer from being charged for a seat released mid-checkout:
+
+1. **In-Flight Grace Window (`PAYING`)**: When `POST /api/checkout` validates an active hold, it transitions `hold_records.status` to `PAYING` and stamps `payment_started_at` (UTC). Both the background `ExpiryWorker` and pre-operation sweeps skip releasing any `PAYING` hold whose `payment_started_at` is within the last **30 seconds** (`SEATFLOW_PAYMENT_GRACE_SECONDS=30`). While `PAYING`, the hold cannot be cancelled (`HTTP 409 PAYMENT_IN_PROGRESS`).
+2. **Stale Recovery**: If a `PAYING` hold exceeds the 30s grace window (e.g., crashed worker), the sweeper safely marks it `EXPIRED` and returns the seats to `AVAILABLE`.
+3. **Late Checkout Rejection (`HTTP 410`)**: If checkout arrives after a hold has genuinely expired, the transaction releases nothing twice, records a **`CHECKOUT_EXPIRED_REJECTED`** row in `activity_logs` explicitly noting *customer must NOT be charged*, commits the audit row, and returns **`HTTP 410 Gone` (`HOLD_EXPIRED`)**.
+4. **Production Refund / Void Path**: In production with a real gateway (two-phase **authorize → confirm seat → capture**), if a hold is lost before DB commit, the gateway authorization is **voided immediately** (no money leaves the customer's bank). If a late capture ever succeeds after a failed DB commit, a **transactional outbox** triggers an automatic idempotent refund and alerts operations for reconciliation.
+
+---
+
 ## Testing Scenarios
 
 ### Automated Test Suite
 
-Run all 13 end-to-end tests (temporary SQLite databases per test; covers 12-thread and 20-thread concurrent races, automatic expiration, direct expired-checkout rejection, cross-customer cancel blocking, idempotency replay and key-reuse conflict, live analytics accuracy, transactional activity feed, reconnection, and raw SQL uniqueness enforcement):
+Run all **18** end-to-end tests (temporary SQLite databases per test; covers 12-thread and 20-thread concurrent races, `PAYING` grace-window protection, checkout vs. expiry-sweep thread races, automatic expiration, direct expired-checkout rejection, anti-hoarding, per-customer and per-IP rate limiting, cross-customer cancel blocking, idempotency replay and key-reuse conflict, live analytics accuracy, transactional activity feed, reconnection, and raw SQL uniqueness enforcement):
 
 ```bash
 python -m unittest discover -s tests -v
+```
+
+### Concurrent Load Test (Stdlib Only)
+
+Fire 500 concurrent hold requests from 500 distinct customer tokens at the same 5 seats (100 contenders/seat):
+
+```bash
+python tests/load_test.py
 ```
 
 ### Frontend JavaScript Syntax Check
@@ -243,6 +264,65 @@ python -m unittest discover -s tests -v
 ```bash
 node --check frontend/app.js
 ```
+
+---
+
+## Proof of Correctness
+
+Real output captured locally on Windows (Python 3.11.9, SQLite WAL mode):
+
+### 1. Automated Test Suite (`python -m unittest discover -s tests -v`)
+
+```text
+test_01_health_static_and_seats_loaded ... ok
+test_02_atomic_hold_and_conflict_rejection ... ok
+test_03_concurrent_race_only_one_wins ... ok
+test_04_automatic_hold_expiration_by_background_worker ... ok
+test_05_checkout_idempotency_and_reconnection ... ok
+test_06_cancel_hold_and_validation_errors ... ok
+test_07_database_uniqueness_prevents_double_booking ... ok
+test_08_reusing_idempotency_key_for_different_hold_rejected ... ok
+test_09_other_customer_cannot_cancel_hold ... ok
+test_10_twenty_concurrent_customers_one_winner ... ok
+test_11_session_reconnection_and_event_date_consistency ... ok
+test_12_expired_hold_rejected_even_before_worker_sweep ... ok
+test_13_live_analytics_and_activity_feed_accuracy ... ok
+test_14_paying_hold_protected_from_expiry_sweep ... ok
+test_15_checkout_racing_with_expiry_sweep ... ok
+test_16_one_active_hold_per_customer_anti_hoarding ... ok
+test_17_rate_limit_per_customer_token ... ok
+test_18_rate_limit_per_ip ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 18.583s
+
+OK
+```
+
+### 2. Concurrent Load Test (`python tests/load_test.py`)
+
+```text
+=== SeatFlow Load Test Summary ===
+Requests sent : 500 (100 contenders/seat, workers=50)
+Target seats  : A1, A2, A3, A4, A5
+Total time    : 2.695s
+Throughput    : 185.5 req/s
+Latency p50   : 3.94 ms
+Latency p95   : 1163.47 ms
+HTTP 201      : 5
+HTTP 409      : 495
+Winners per seat:
+  Seat A1 (id=1): 1 winner(s) [OK]
+  Seat A2 (id=2): 1 winner(s) [OK]
+  Seat A3 (id=3): 1 winner(s) [OK]
+  Seat A4 (id=4): 1 winner(s) [OK]
+  Seat A5 (id=5): 1 winner(s) [OK]
+DB HELD seats : 5/5
+HOLD_CREATED  : 5 activity log row(s)
+RESULT: PASSED (exactly 1 winner per seat, zero double holds)
+```
+
+Notice the high p95 tail (`1163.47 ms`) even at 50 concurrent workers: SQLite serializes all writers behind a single database lock. Zero seats were double-held (5 × `201`, 495 × `409`), proving correctness — while illustrating why production must replace single-node SQLite with the distributed design below.
 
 ### Manual Evaluation Checklist
 
@@ -274,12 +354,32 @@ Built and refined with AI assistance (Antigravity) during a timed full-stack dev
 
 ## Design Note: Scaling to 50,000 Seats and 500,000 Users
 
-> **Important — Local SQLite Demo vs. Proposed Production Architecture:**  
-> This runnable demo intentionally uses **single-node SQLite** for zero-dependency portability and easy local evaluation. SQLite serializes writes on one file and cannot scale to 500,000 concurrent internet users across multiple servers. In production, the system would replace SQLite with the distributed architecture described below:
+> **Local SQLite Demo vs. Proposed Production Architecture:**  
+> This runnable demo uses **single-node SQLite** for zero-dependency portability. In the load test above, SQLite stayed 100% correct but serialized writes to `185.5 req/s` with a `1.16s` p95 tail at just 50 concurrent workers. Below is the concrete production architecture for **50,000 seats** and **500,000 users arriving within 10 minutes**.
 
-- **1. TRAFFIC MANAGEMENT:** Use a virtual waiting room, rate limiting, admission control, and load-balanced stateless application servers to manage the initial burst of 500,000 users.
-- **2. SEAT INVENTORY:** Use a partitioned, highly available PostgreSQL database with event and seat identifiers. Maintain an authoritative inventory rather than trusting cached seat availability.
-- **3. ATOMIC SEAT HOLDS:** Use row-level locking or conditional atomic updates with short-lived database-backed holds. Ensure only one customer can acquire a seat.
-- **4. HOLD EXPIRATION:** Use TTL-based expiration workers and Redis for fast notifications or temporary coordination, while keeping the persistent database authoritative.
-- **5. SAFE PAYMENT PROCESSING:** Authorize payment while the hold is valid. Confirm the seat booking transactionally, use idempotency keys and an outbox for reliable payment capture, and never capture money for an unconfirmed booking.
-- **6. SCALABILITY AND RECOVERY:** Partition traffic by event or seat section, use queues and backpressure, monitor contention and failures, and allow customers to recover their session and booking state after reconnecting.
+### Back-of-Envelope Sizing
+
+- **Arrival rate:** `500,000 users / 600s ≈ 833 users/s` average, with a realistic **10–50× opening burst (`~8,300–41,600 req/s`) in the first 30 seconds** as everyone hits refresh when doors open.
+- **Hot dataset size:** `50,000 seats` is a **small hot set** (~tens of MB including indexes) — it easily fits in memory in PostgreSQL shared buffers and Redis, though write contention is heavily skewed toward the best sections (e.g., front-row VIP).
+- **Read-amplification trap:** If 500,000 connected clients poll `GET /api/seats` every 5 seconds (like the local demo SPA does), that generates **`500,000 / 5 ≈ 100,000 req/s`** of read traffic *alone*. Production must **never** send those reads straight to the primary database: serve seat-map snapshots via a **CDN / edge cache with a 1–2s TTL** or **Server-Sent Events (SSE) / WebSocket fan-out** for delta updates, while keeping the database strictly authoritative for holds and bookings.
+
+### Demo-to-Production Component Mapping
+
+| Concern | Local Demo (This Repo) | Production Architecture |
+| --- | --- | --- |
+| **Atomic seat hold** | SQLite `BEGIN IMMEDIATE` + conditional `UPDATE` | PostgreSQL conditional `UPDATE ... WHERE status = 'AVAILABLE'` (row-level lock) optionally fronted by Redis `SET NX EX` |
+| **Double-booking invariant** | `UNIQUE(seat_id)` on `booking_items` | **`UNIQUE(seat_id)` stays** in PostgreSQL as the final hard database guarantee |
+| **Database topology** | Single-node SQLite WAL file | Partitioned, highly available PostgreSQL (partitioned by `event_id` / section) with read replicas |
+| **Hold expiration** | `ExpiryWorker` daemon thread (5s loop) | Redis TTL / delay queue for fast release signals + idempotent DB sweeper |
+| **Seat-map reads** | 5s client polling → `GET /api/seats` | CDN/edge cache (1–2s TTL) or SSE/WebSocket push (~100k req/s absorbed off DB) |
+| **Traffic shaping & anti-hoarding** | In-memory `SlidingWindowRateLimiter` (20/10s per customer & IP) | Virtual waiting room (queue/token admission) + edge WAF + Redis sliding-window rate limiter |
+| **Payment processing** | Simulated `DEMO` checkout + `PAYING` 30s grace window | Payment gateway auth while hold is valid → transactional DB confirm → outbox-driven capture (auto-void/refund on failure) |
+
+### Six Core Architecture Pillars
+
+- **1. TRAFFIC MANAGEMENT:** Put a virtual waiting room (admission token queue), edge WAF rate limiting, and load-balanced stateless API servers in front of the booking service to smooth the 10–50× opening burst into sustainable write throughput.
+- **2. SEAT INVENTORY:** Store the 50,000-seat hot set in partitioned, highly available PostgreSQL keyed by `(event_id, seat_id)`. Serve seat-map reads from a 1–2s TTL CDN/cache or SSE stream so 500k clients don't generate ~100k req/s directly against the database.
+- **3. ATOMIC SEAT HOLDS:** Acquire seats exclusively via conditional atomic `UPDATE` statements (`WHERE status = 'AVAILABLE'`) or short row-level locks with one active hold per customer (`UNIQUE` / partial index) and optional Redis `SET NX EX` pre-filtering.
+- **4. HOLD EXPIRATION:** Pair TTL-based expiration workers (Redis / delay queues) with an idempotent DB sweeper that respects the `PAYING` grace window and keeps the persistent database authoritative for seat release.
+- **5. SAFE PAYMENT PROCESSING:** Authorize payment while the hold is valid (`PAYING` state). Confirm seats transactionally using idempotency keys and a transactional outbox to capture payment reliably; void authorizations immediately on expired holds and never capture money for an unconfirmed booking.
+- **6. SCALABILITY AND RECOVERY:** Partition writes by event or seating section, apply backpressure and queue shedding under spike conditions, monitor lock wait times / p95 contention / 409 ratios, and let reconnecting clients restore active holds and bookings from the authoritative backend state.
