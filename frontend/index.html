@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SeatFlow — The Grand Music Festival 2026</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Sticky Top Navigation -->
+  <header class="navbar">
+    <div class="nav-container">
+      <a href="#events" class="brand" data-view-link="events">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <rect x="2" y="5" width="20" height="14" rx="4" fill="currentColor" opacity="0.14"/>
+            <path d="M5 9.5C5 8.11929 6.11929 7 7.5 7H16.5C17.8807 7 19 8.11929 19 9.5V11C17.8954 11 17 11.8954 17 13C17 14.1046 17.8954 15 19 15V16.5C19 17.8807 17.8807 19 16.5 19H7.5C6.11929 19 5 17.8807 5 16.5V15C6.10457 15 7 14.1046 7 13C7 11.8954 6.10457 11 5 11V9.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M10 10.5V15.5M14 10.5V15.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="1.5 2"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">SeatFlow</span>
+          <span class="brand-tagline">Your seat. Your moment.</span>
+        </span>
+      </a>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <button class="nav-btn active" data-view="events" type="button">Events</button>
+        <button class="nav-btn" data-view="bookings" type="button">
+          My Bookings
+          <span class="nav-badge hidden" id="nav-bookings-count">0</span>
+        </button>
+        <button class="nav-btn" data-view="account" type="button">My Account</button>
+      </nav>
+
+      <div class="nav-session">
+        <button class="session-pill" id="session-pill" type="button" title="Switch or inspect current customer session">
+          <span class="session-dot"></span>
+          <span id="nav-session-label">Guest Session</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <main class="page-container">
+    <!-- ==================== EVENTS VIEW ==================== -->
+    <section id="view-events" class="view active">
+      <!-- Concert Hero -->
+      <div class="hero-card">
+        <div class="hero-content">
+          <div class="hero-badges">
+            <span class="pill pill-accent">Live Booking Open</span>
+            <span class="pill pill-neutral">Demo Mode • SQLite Atomic Holds</span>
+          </div>
+          <h1 id="hero-event-name">The Grand Music Festival 2026</h1>
+          <p class="hero-description" id="hero-event-desc">
+            An unforgettable night of live stadium acoustics, headline performances, immersive stage visuals, and reserved seating.
+          </p>
+
+          <div class="hero-meta">
+            <div class="meta-item">
+              <span class="meta-label">Venue</span>
+              <span class="meta-value" id="hero-venue">Ahmedabad Arena</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Date</span>
+              <span class="meta-value" id="hero-date">Saturday, 21 November 2026</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Showtime</span>
+              <span class="meta-value" id="hero-time">6:30 PM IST (Gates open 5:00 PM)</span>
+            </div>
+          </div>
+
+          <div class="hero-actions">
+            <button class="btn btn-primary btn-lg" id="btn-scroll-seats" type="button">
+              Book Tickets
+            </button>
+            <button class="btn btn-secondary btn-lg" id="btn-hero-bookings" type="button">
+              View My Bookings
+            </button>
+          </div>
+        </div>
+
+        <!-- Illustrative CSS Concert Artwork -->
+        <div class="hero-art" aria-hidden="true">
+          <div class="art-glow art-glow-1"></div>
+          <div class="art-glow art-glow-2"></div>
+          <div class="spotlight spotlight-left"></div>
+          <div class="spotlight spotlight-right"></div>
+          <div class="stage-ring stage-ring-1"></div>
+          <div class="stage-ring stage-ring-2"></div>
+          <div class="stage-ring stage-ring-3"></div>
+          <div class="equalizer">
+            <span></span><span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <div class="art-ticket-card">
+            <div class="art-ticket-top">
+              <span>ADMIT ONE</span>
+              <span class="art-ticket-live">● LIVE</span>
+            </div>
+            <div class="art-ticket-title">GMF ’26</div>
+            <div class="art-ticket-sub">AHMEDABAD ARENA • 12 ROWS</div>
+            <div class="art-ticket-footer">
+              <div>
+                <small>VIP FROM</small>
+                <strong>₹4,999</strong>
+              </div>
+              <div>
+                <small>HOLD WINDOW</small>
+                <strong>02:00 MIN</strong>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Booking Workspace -->
+      <div id="seating-workspace" class="workspace-grid">
+        <!-- Left: Interactive Seat Map -->
+        <div class="card seatmap-card">
+          <div class="card-header seatmap-header">
+            <div>
+              <h2>Select Your Seats</h2>
+              <p class="subtitle">Real-time availability loaded directly from the backend database.</p>
+            </div>
+            <div class="seatmap-controls">
+              <div class="stat-chips" id="availability-stats">
+                <span class="stat-chip chip-available"><strong id="stat-available">--</strong> Free</span>
+                <span class="stat-chip chip-held"><strong id="stat-held">--</strong> Held</span>
+                <span class="stat-chip chip-sold"><strong id="stat-sold">--</strong> Sold</span>
+              </div>
+              <button class="btn btn-ghost btn-sm" id="btn-refresh-seats" type="button" title="Refresh live seat availability">
+                ↻ Refresh
+              </button>
+            </div>
+          </div>
+
+          <!-- Legend -->
+          <div class="legend-bar">
+            <div class="legend-items">
+              <span class="legend-item"><i class="seat-swatch swatch-available"></i> Available</span>
+              <span class="legend-item"><i class="seat-swatch swatch-selected"></i> Selected / Your Hold</span>
+              <span class="legend-item"><i class="seat-swatch swatch-held"></i> Held by Another</span>
+              <span class="legend-item"><i class="seat-swatch swatch-sold"></i> Sold</span>
+            </div>
+            <div class="sync-status" id="sync-status">
+              <span class="sync-dot"></span> Syncing…
+            </div>
+          </div>
+
+          <!-- Curved Stage -->
+          <div class="stage-wrapper">
+            <div class="stage-arc">
+              <span>MAIN STAGE</span>
+            </div>
+          </div>
+
+          <!-- Dynamic Seat Grid -->
+          <div class="seatmap-scroll">
+            <div id="seatmap-grid" class="seatmap-grid">
+              <div class="loading-state">Loading arena seating from database…</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Booking Summary -->
+        <aside class="summary-column">
+          <div class="card summary-card sticky-summary">
+            <div class="card-header">
+              <div>
+                <h3 id="summary-title">Booking Summary</h3>
+                <p class="subtitle" id="summary-subtitle">Pick up to 8 available seats</p>
+              </div>
+              <span class="count-badge" id="selected-count">0</span>
+            </div>
+
+            <!-- Active Hold Banner (hidden unless user has active server hold) -->
+            <div id="hold-banner" class="hold-banner hidden">
+              <div class="hold-banner-top">
+                <span class="hold-status-label">Seats Held Atomically</span>
+                <span class="countdown-timer" id="hold-countdown">02:00</span>
+              </div>
+              <div class="hold-progress-track">
+                <div class="hold-progress-bar" id="hold-progress-bar" style="width: 100%"></div>
+              </div>
+              <p class="hold-banner-note">
+                Complete demo payment before the timer reaches zero or seats return to sale automatically.
+              </p>
+              <div class="hold-token-line">
+                Hold ref: <code id="hold-token-preview">—</code>
+              </div>
+            </div>
+
+            <!-- Seat List -->
+            <div id="summary-seats-list" class="summary-seats-list">
+              <div class="empty-summary">
+                <div class="empty-icon" aria-hidden="true">🎟️</div>
+                <p>No seats selected yet.</p>
+                <span>Click any green seat on the map to begin your booking.</span>
+              </div>
+            </div>
+
+            <!-- Totals -->
+            <div class="summary-totals">
+              <div class="total-row">
+                <span>Selected seats</span>
+                <strong id="summary-qty">0</strong>
+              </div>
+              <div class="total-row">
+                <span>Booking fee (demo)</span>
+                <strong>₹0</strong>
+              </div>
+              <div class="total-row grand-total">
+                <span>Total amount</span>
+                <strong id="summary-total">₹0</strong>
+              </div>
+            </div>
+
+            <!-- Actions -->
+            <div class="summary-actions" id="draft-actions">
+              <button class="btn btn-primary btn-block" id="btn-hold-seats" type="button" disabled>
+                Hold Selected Seats
+              </button>
+              <button class="btn btn-ghost btn-block btn-sm" id="btn-clear-selection" type="button" disabled>
+                Clear Selection
+              </button>
+            </div>
+
+            <div class="summary-actions hidden" id="hold-actions">
+              <button class="btn btn-primary btn-block" id="btn-open-payment" type="button">
+                Continue to Payment
+              </button>
+              <button class="btn btn-danger-outline btn-block btn-sm" id="btn-cancel-hold" type="button">
+                Cancel Hold &amp; Release Seats
+              </button>
+            </div>
+
+            <div class="summary-footnote">
+              <span class="lock-dot"></span>
+              Backend-authoritative UTC timestamps prevent double booking under concurrent load.
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ==================== MY BOOKINGS VIEW ==================== -->
+    <section id="view-bookings" class="view">
+      <div class="section-header-row">
+        <div>
+          <h2>My Bookings</h2>
+          <p class="subtitle">Confirmed reservations linked to your current customer session.</p>
+        </div>
+        <div class="header-actions">
+          <button class="btn btn-secondary btn-sm" id="btn-refresh-bookings" type="button">↻ Refresh</button>
+          <button class="btn btn-primary btn-sm" id="btn-bookings-to-events" type="button">+ Book More Seats</button>
+        </div>
+      </div>
+
+      <div id="bookings-list" class="bookings-list">
+        <div class="card empty-card">
+          <p>Loading your bookings…</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== MY ACCOUNT VIEW ==================== -->
+    <section id="view-account" class="view">
+      <div class="section-header-row">
+        <div>
+          <h2>My Account &amp; Session Tester</h2>
+          <p class="subtitle">Manage your local customer identity or switch sessions to test multi-user seat conflicts.</p>
+        </div>
+      </div>
+
+      <div class="account-grid">
+        <div class="card">
+          <h3>Current Customer Session</h3>
+          <p class="subtitle">Stored in browser <code>localStorage</code> and sent to the backend for hold ownership and reconnection.</p>
+
+          <div class="info-box">
+            <span class="info-label">Active Session Name</span>
+            <strong id="account-session-name">Customer A</strong>
+          </div>
+
+          <div class="info-box">
+            <span class="info-label">Customer Token</span>
+            <div class="token-copy-row">
+              <code id="account-customer-token">—</code>
+              <button class="btn btn-ghost btn-sm" id="btn-copy-token" type="button">Copy</button>
+            </div>
+          </div>
+
+          <div class="account-switcher">
+            <h4>Quick Session Switcher (for testing)</h4>
+            <p class="subtitle">Switch between two independent customer sessions inside this tab, or open an incognito window for true side-by-side testing.</p>
+            <div class="switcher-buttons">
+              <button class="btn btn-secondary" id="btn-switch-a" type="button">Use Customer A</button>
+              <button class="btn btn-secondary" id="btn-switch-b" type="button">Use Customer B</button>
+              <button class="btn btn-ghost" id="btn-new-session" type="button">+ New Random Customer</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Evaluator Quick Checklist</h3>
+          <p class="subtitle">Verify all core SeatFlow concurrency guarantees directly from the UI.</p>
+          <ol class="checklist">
+            <li><strong>Availability:</strong> Open Events and confirm seats load from SQLite.</li>
+            <li><strong>Atomic Hold:</strong> Select seats as Customer A and click <em>Hold Selected Seats</em>.</li>
+            <li><strong>Conflict Protection:</strong> Switch to Customer B (or open an incognito tab) — Customer A's seats show orange and cannot be held (HTTP 409).</li>
+            <li><strong>Auto Expiration:</strong> Wait for the 2-minute countdown to hit zero; seats automatically return to green.</li>
+            <li><strong>Checkout:</strong> Hold seats and complete the <em>Demo Payment</em> modal to mark them grey (SOLD).</li>
+            <li><strong>Idempotency:</strong> Click <em>Test Duplicate Checkout</em> in the confirmation modal — same booking reference returns with zero duplicates.</li>
+            <li><strong>Reconnection:</strong> Refresh the page — active holds, countdown, and booking history restore from the server.</li>
+          </ol>
+
+          <div class="health-box">
+            <button class="btn btn-secondary btn-sm" id="btn-check-health" type="button">Check Backend Health</button>
+            <span id="health-status-text" class="subtitle">Not checked yet</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== PAYMENT MODAL ==================== -->
+  <div id="payment-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <button class="modal-close" id="btn-close-modal" type="button" aria-label="Close modal">×</button>
+
+      <!-- Step 1: Review & Pay -->
+      <div id="modal-step-pay">
+        <div class="demo-banner">
+          <strong>DEMO PAYMENT</strong> — Simulated checkout only. No real money is charged.
+        </div>
+
+        <h2 id="modal-title">Complete Your Reservation</h2>
+        <p class="subtitle">The Grand Music Festival 2026 • Ahmedabad Arena</p>
+
+        <div class="modal-hold-timer">
+          <span>Hold expires in</span>
+          <strong id="modal-countdown">02:00</strong>
+        </div>
+
+        <div class="modal-summary-box">
+          <div class="modal-row">
+            <span>Selected seats</span>
+            <strong id="modal-seat-labels">—</strong>
+          </div>
+          <div id="modal-seat-breakdown" class="modal-seat-breakdown"></div>
+          <div class="modal-row modal-total">
+            <span>Total payable (DEMO)</span>
+            <strong id="modal-total-amount">₹0</strong>
+          </div>
+        </div>
+
+        <div class="payment-method-box">
+          <span class="info-label">Simulated Payment Method</span>
+          <div class="method-options">
+            <label class="method-option">
+              <input type="radio" name="demo-method" value="upi" checked />
+              <span>Demo UPI (Instant)</span>
+            </label>
+            <label class="method-option">
+              <input type="radio" name="demo-method" value="card" />
+              <span>Demo Card (•••• 4242)</span>
+            </label>
+          </div>
+          <p class="idempotency-hint">
+            Idempotency key: <code id="modal-idem-key">—</code>
+          </p>
+        </div>
+
+        <div id="modal-error" class="inline-error hidden"></div>
+
+        <div class="modal-actions">
+          <button class="btn btn-secondary" id="btn-cancel-modal" type="button">Back to Seats</button>
+          <button class="btn btn-primary" id="btn-confirm-payment" type="button">
+            Confirm Demo Payment
+          </button>
+        </div>
+      </div>
+
+      <!-- Step 2: Confirmation -->
+      <div id="modal-step-success" class="hidden">
+        <div class="success-icon-wrap" aria-hidden="true">✓</div>
+        <div class="success-heading">
+          <span class="pill pill-success" id="confirm-status-pill">PAID • DEMO</span>
+          <h2>Booking Confirmed!</h2>
+          <p class="subtitle" id="confirm-message">Your seats are permanently locked in your name.</p>
+        </div>
+
+        <div class="modal-summary-box confirmation-box">
+          <div class="modal-row">
+            <span>Booking Reference</span>
+            <code class="ref-code" id="confirm-ref">—</code>
+          </div>
+          <div class="modal-row">
+            <span>Seats</span>
+            <strong id="confirm-seats">—</strong>
+          </div>
+          <div class="modal-row">
+            <span>Amount Paid (Demo)</span>
+            <strong id="confirm-amount">—</strong>
+          </div>
+          <div class="modal-row">
+            <span>Status</span>
+            <strong id="confirm-status">PAID</strong>
+          </div>
+          <div class="modal-row">
+            <span>Booked At (UTC)</span>
+            <span id="confirm-date">—</span>
+          </div>
+        </div>
+
+        <div id="idempotent-result-box" class="idempotent-result hidden"></div>
+
+        <div class="modal-actions confirmation-actions">
+          <button class="btn btn-secondary btn-sm" id="btn-test-duplicate" type="button">
+            Test Duplicate Checkout
+          </button>
+          <button class="btn btn-ghost btn-sm" id="btn-success-bookings" type="button">
+            View My Bookings
+          </button>
+          <button class="btn btn-primary" id="btn-success-done" type="button">
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <div class="page-container footer-inner">
+      <span><strong>SeatFlow</strong> — Your seat. Your moment.</span>
+      <span>Demo Ticket Platform • SQLite Atomic Concurrency Showcase</span>
+    </div>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>
