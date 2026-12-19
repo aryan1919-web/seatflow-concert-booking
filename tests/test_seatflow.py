@@ -337,6 +337,231 @@ class SeatFlowEndToEndTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_08_reusing_idempotency_key_for_different_hold_rejected(self) -> None:
+        [s1, s2] = self._get_available_seat_ids(2)
+        customer = "idem-reuse-buyer"
+        shared_key = "idem-shared-key-001"
+
+        # Hold and checkout seat 1 with shared_key
+        status, hold1 = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds",
+            {"seat_ids": [s1], "customer_token": customer},
+        )
+        self.assertEqual(status, 201)
+
+        status, co1 = http_json(
+            self.base_url,
+            "POST",
+            "/api/checkout",
+            {"hold_token": hold1["hold_token"], "customer_token": customer, "idempotency_key": shared_key},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(co1["booking"]["status"], "PAID")
+
+        # Hold seat 2 and attempt checkout reusing the exact same idempotency key
+        status, hold2 = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds",
+            {"seat_ids": [s2], "customer_token": customer},
+        )
+        self.assertEqual(status, 201)
+
+        status, conflict = http_json(
+            self.base_url,
+            "POST",
+            "/api/checkout",
+            {"hold_token": hold2["hold_token"], "customer_token": customer, "idempotency_key": shared_key},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(conflict["code"], "IDEMPOTENCY_CONFLICT")
+
+        # Seat 2 must still be HELD (not mistakenly SOLD or lost)
+        _, seats_after = http_json(self.base_url, "GET", "/api/seats")
+        by_id = {s["id"]: s for s in seats_after["seats"]}
+        self.assertEqual(by_id[s2]["status"], "HELD")
+
+    def test_09_other_customer_cannot_cancel_hold(self) -> None:
+        [s1] = self._get_available_seat_ids(1)
+        owner = "hold-owner-cust"
+        attacker = "other-cust-attacker"
+
+        status, hold = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds",
+            {"seat_ids": [s1], "customer_token": owner},
+        )
+        self.assertEqual(status, 201)
+
+        # Attacker attempts to cancel owner's hold
+        status, err = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds/cancel",
+            {"customer_token": attacker, "hold_token": hold["hold_token"]},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(err["code"], "HOLD_NOT_OWNED")
+
+        # Owner's hold remains active and seat stays HELD
+        status, current = http_json(
+            self.base_url,
+            "GET",
+            f"/api/holds/current?customer_token={owner}",
+        )
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(current["hold"])
+        self.assertEqual(current["hold"]["hold_token"], hold["hold_token"])
+
+    def test_10_twenty_concurrent_customers_one_winner(self) -> None:
+        [target_seat] = self._get_available_seat_ids(1)
+
+        def race(idx: int) -> tuple[int, dict]:
+            return http_json(
+                self.base_url,
+                "POST",
+                "/api/holds",
+                {"seat_ids": [target_seat], "customer_token": f"crowd-user-{idx:02d}"},
+            )
+
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            results = list(pool.map(race, range(20)))
+
+        statuses = [code for code, _ in results]
+        self.assertEqual(statuses.count(201), 1, f"Expected exactly 1 winner out of 20, got: {statuses}")
+        self.assertEqual(statuses.count(409), 19, f"Expected 19 conflicts out of 20, got: {statuses}")
+
+        # Verify activity feed logged exactly ONE HOLD_CREATED for the winner (no rolled-back phantoms)
+        status, act = http_json(self.base_url, "GET", "/api/activity?limit=50")
+        self.assertEqual(status, 200)
+        hold_created_events = [a for a in act["activities"] if a["event_type"] == "HOLD_CREATED"]
+        self.assertEqual(len(hold_created_events), 1)
+
+    def test_11_session_reconnection_and_event_date_consistency(self) -> None:
+        [s1] = self._get_available_seat_ids(1)
+        customer = "reconn-session-user"
+
+        status, hold = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds",
+            {"seat_ids": [s1], "customer_token": customer},
+        )
+        self.assertEqual(status, 201)
+
+        # Simulate fresh page load: fetch seats, current hold, and bookings with same token
+        status, seats_payload = http_json(self.base_url, "GET", f"/api/seats?customer_token={customer}")
+        self.assertEqual(status, 200)
+        self.assertEqual(seats_payload["event"]["date"], "Saturday, 26 December 2026")
+        by_id = {s["id"]: s for s in seats_payload["seats"]}
+        self.assertTrue(by_id[s1]["owned_by_me"])
+
+        status, current = http_json(self.base_url, "GET", f"/api/holds/current?customer_token={customer}")
+        self.assertEqual(status, 200)
+        self.assertEqual(current["hold"]["hold_token"], hold["hold_token"])
+
+        status, bookings_resp = http_json(self.base_url, "GET", f"/api/bookings?customer_token={customer}")
+        self.assertEqual(status, 200)
+        self.assertEqual(bookings_resp["event"]["date"], "Saturday, 26 December 2026")
+
+    def test_12_expired_hold_rejected_even_before_worker_sweep(self) -> None:
+        # Use a long interval check by backdating hold expiry directly in SQLite
+        [s1] = self._get_available_seat_ids(1)
+        customer = "direct-expire-user"
+        status, hold = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds",
+            {"seat_ids": [s1], "customer_token": customer},
+        )
+        self.assertEqual(status, 201)
+        hold_token = hold["hold_token"]
+
+        past_iso = "2020-01-01T00:00:00.000000Z"
+        conn = db.get_connection(self.db_path)
+        try:
+            conn.execute("UPDATE seats SET held_until = ? WHERE hold_token = ?", (past_iso, hold_token))
+            conn.execute("UPDATE hold_records SET expires_at = ? WHERE hold_token = ?", (past_iso, hold_token))
+        finally:
+            conn.close()
+
+        # Checkout must reject with 410 Gone and release seat immediately
+        status, err = http_json(
+            self.base_url,
+            "POST",
+            "/api/checkout",
+            {"hold_token": hold_token, "customer_token": customer, "idempotency_key": "idem-direct-exp"},
+        )
+        self.assertEqual(status, 410)
+        self.assertEqual(err["code"], "HOLD_EXPIRED")
+
+        _, seats_after = http_json(self.base_url, "GET", "/api/seats")
+        by_id = {s["id"]: s for s in seats_after["seats"]}
+        self.assertEqual(by_id[s1]["status"], "AVAILABLE")
+
+    def test_13_live_analytics_and_activity_feed_accuracy(self) -> None:
+        # Baseline analytics from seeded DB
+        status, base_analytics = http_json(self.base_url, "GET", "/api/analytics")
+        self.assertEqual(status, 200)
+        self.assertEqual(base_analytics["total_seats"], 192)
+        self.assertEqual(base_analytics["sold_seats"], len(config.SEED_SOLD_SEATS))
+        initial_revenue = base_analytics["total_revenue"]
+        initial_bookings = base_analytics["confirmed_bookings_count"]
+
+        [s1, s2] = self._get_available_seat_ids(2)
+        customer = "analytics-buyer-1"
+        status, hold = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds",
+            {"seat_ids": [s1, s2], "customer_token": customer},
+        )
+        self.assertEqual(status, 201)
+
+        # Held count increases while revenue remains unchanged
+        _, during_hold = http_json(self.base_url, "GET", "/api/analytics")
+        self.assertEqual(during_hold["held_seats"], 2)
+        self.assertEqual(during_hold["total_revenue"], initial_revenue)
+
+        # Complete checkout
+        status, co = http_json(
+            self.base_url,
+            "POST",
+            "/api/checkout",
+            {"hold_token": hold["hold_token"], "customer_token": customer, "idempotency_key": "idem-analytics-1"},
+        )
+        self.assertEqual(status, 201)
+        added_amount = co["booking"]["amount"]
+
+        # Revenue, sold count, bookings count, and occupancy all update accurately from DB
+        _, after_co = http_json(self.base_url, "GET", "/api/analytics")
+        self.assertEqual(after_co["held_seats"], 0)
+        self.assertEqual(after_co["sold_seats"], base_analytics["sold_seats"] + 2)
+        self.assertEqual(after_co["confirmed_bookings_count"], initial_bookings + 1)
+        self.assertEqual(after_co["total_revenue"], initial_revenue + added_amount)
+        expected_occ = round((after_co["sold_seats"] / 192) * 100, 1)
+        self.assertEqual(after_co["occupancy_pct"], expected_occ)
+
+        # Activity feed contains HOLD_CREATED, PAYMENT_DEMO_COMPLETED, BOOKING_CONFIRMED
+        _, act = http_json(self.base_url, "GET", "/api/activity?limit=20")
+        event_types = {a["event_type"] for a in act["activities"]}
+        self.assertIn("HOLD_CREATED", event_types)
+        self.assertIn("PAYMENT_DEMO_COMPLETED", event_types)
+        self.assertIn("BOOKING_CONFIRMED", event_types)
+
+        # Verify cancel also emits HOLD_CANCELLED
+        [s3] = self._get_available_seat_ids(1)
+        status, hold_c = http_json(self.base_url, "POST", "/api/holds", {"seat_ids": [s3], "customer_token": "cancel-log-user"})
+        self.assertEqual(status, 201)
+        status, _ = http_json(self.base_url, "POST", "/api/holds/cancel", {"customer_token": "cancel-log-user", "hold_token": hold_c["hold_token"]})
+        self.assertEqual(status, 200)
+        _, act2 = http_json(self.base_url, "GET", "/api/activity?limit=20")
+        event_types_2 = {a["event_type"] for a in act2["activities"]}
+        self.assertIn("HOLD_CANCELLED", event_types_2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

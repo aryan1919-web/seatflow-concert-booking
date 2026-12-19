@@ -90,13 +90,62 @@ CREATE TABLE IF NOT EXISTS hold_records (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS activity_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL CHECK(event_type IN (
+        'HOLD_CREATED',
+        'HOLD_CANCELLED',
+        'HOLD_EXPIRED',
+        'BOOKING_CONFIRMED',
+        'PAYMENT_DEMO_COMPLETED'
+    )),
+    message TEXT NOT NULL,
+    reference_token TEXT,
+    customer_label TEXT,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_seats_event_status ON seats(event_id, status);
 CREATE INDEX IF NOT EXISTS idx_seats_hold_token ON seats(hold_token);
 CREATE INDEX IF NOT EXISTS idx_seats_status_held_until ON seats(status, held_until);
 CREATE INDEX IF NOT EXISTS idx_bookings_customer_token ON bookings(customer_token);
 CREATE INDEX IF NOT EXISTS idx_booking_items_booking_id ON booking_items(booking_id);
 CREATE INDEX IF NOT EXISTS idx_hold_records_customer_status ON hold_records(customer_token, status);
+CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(id DESC);
 """
+
+
+def mask_customer(customer_token: Optional[str]) -> str:
+    """Return a short privacy-friendly label for activity logs."""
+    if not customer_token:
+        return "System"
+    cleaned = customer_token.strip()
+    if len(cleaned) <= 6:
+        return f"guest-{cleaned}"
+    return f"cust-••{cleaned[-4:]}"
+
+
+def log_activity_in_tx(
+    conn: sqlite3.Connection,
+    event_type: str,
+    message: str,
+    reference_token: Optional[str] = None,
+    customer_token: Optional[str] = None,
+    created_at: Optional[str] = None,
+) -> None:
+    """Append an activity log row within the caller's active SQLite transaction.
+
+    Because this uses the same connection and transaction as booking/hold mutations,
+    a rolled-back transaction will never leave a phantom activity record.
+    """
+    ts = created_at if created_at is not None else utc_iso()
+    conn.execute(
+        """
+        INSERT INTO activity_logs (event_type, message, reference_token, customer_label, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (event_type, message, reference_token, mask_customer(customer_token), ts),
+    )
 
 
 def init_db(db_path: Optional[Path] = None, seed_demo_sold: bool = True) -> None:
@@ -198,6 +247,15 @@ def _seed_initial_sold_seats(conn: sqlite3.Connection) -> None:
             (booking_id, r["id"], r["price"]),
         )
 
+    log_activity_in_tx(
+        conn,
+        "BOOKING_CONFIRMED",
+        f"Initial demo booking {booking_ref} seeded with {len(seat_rows)} seats.",
+        reference_token=booking_ref,
+        customer_token="seed-demo-buyer",
+        created_at=now_iso,
+    )
+
 
 def expire_holds_in_tx(conn: sqlite3.Connection, now_iso: Optional[str] = None) -> int:
     """Release expired HELD seats inside an active write transaction.
@@ -205,14 +263,21 @@ def expire_holds_in_tx(conn: sqlite3.Connection, now_iso: Optional[str] = None) 
     Never touches SOLD seats.
     """
     current_iso = now_iso if now_iso is not None else utc_iso()
-    expired_tokens_rows = conn.execute(
+    expired_seat_rows = conn.execute(
         """
-        SELECT DISTINCT hold_token
+        SELECT hold_token, row_label, seat_number
         FROM seats
         WHERE status = 'HELD' AND held_until IS NOT NULL AND held_until <= ?
+        ORDER BY row_label, seat_number
         """,
         (current_iso,),
     ).fetchall()
+
+    seats_by_token: dict[str, list[str]] = {}
+    for row in expired_seat_rows:
+        tok = row["hold_token"]
+        if tok:
+            seats_by_token.setdefault(tok, []).append(f"{row['row_label']}{row['seat_number']}")
 
     cur = conn.execute(
         """
@@ -224,17 +289,29 @@ def expire_holds_in_tx(conn: sqlite3.Connection, now_iso: Optional[str] = None) 
     )
     released_count = cur.rowcount
 
-    for row in expired_tokens_rows:
-        token = row["hold_token"]
-        if token:
-            conn.execute(
-                """
-                UPDATE hold_records
-                SET status = 'EXPIRED'
-                WHERE hold_token = ? AND status = 'ACTIVE'
-                """,
-                (token,),
-            )
+    for token, labels in seats_by_token.items():
+        hr = conn.execute(
+            "SELECT customer_token, status FROM hold_records WHERE hold_token = ?",
+            (token,),
+        ).fetchone()
+        conn.execute(
+            """
+            UPDATE hold_records
+            SET status = 'EXPIRED'
+            WHERE hold_token = ? AND status = 'ACTIVE'
+            """,
+            (token,),
+        )
+        cust_tok = hr["customer_token"] if hr else None
+        seat_summary = ", ".join(labels)
+        log_activity_in_tx(
+            conn,
+            "HOLD_EXPIRED",
+            f"Hold expired — released {len(labels)} seat(s): {seat_summary}.",
+            reference_token=token[-10:],
+            customer_token=cust_tok,
+            created_at=current_iso,
+        )
 
     conn.execute(
         """

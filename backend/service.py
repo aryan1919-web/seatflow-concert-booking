@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from backend import config
-from backend.db import expire_holds_in_tx, get_connection, utc_iso, utc_now
+from backend.db import expire_holds_in_tx, get_connection, log_activity_in_tx, utc_iso, utc_now
 
 TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{4,128}$")
 
@@ -330,6 +330,16 @@ def create_hold(
                 (hold_token,),
             ).fetchall()
 
+            labels_summary = ", ".join(_format_seat_label(r["row_label"], r["seat_number"]) for r in updated_rows)
+            log_activity_in_tx(
+                conn,
+                "HOLD_CREATED",
+                f"Held {len(updated_rows)} seat(s): {labels_summary} ({config.HOLD_TTL_SECONDS}s TTL).",
+                reference_token=hold_token[-10:],
+                customer_token=customer,
+                created_at=now_iso,
+            )
+
             conn.execute("COMMIT")
         except ServiceError:
             raise
@@ -483,6 +493,16 @@ def cancel_hold(
                 }
 
             placeholders = ",".join("?" for _ in target_tokens)
+            held_before_rows = conn.execute(
+                f"""
+                SELECT hold_token, row_label, seat_number
+                FROM seats
+                WHERE hold_token IN ({placeholders}) AND status = 'HELD'
+                ORDER BY row_label, seat_number
+                """,
+                target_tokens,
+            ).fetchall()
+
             cur = conn.execute(
                 f"""
                 UPDATE seats
@@ -501,6 +521,20 @@ def cancel_hold(
                 """,
                 target_tokens,
             )
+
+            cancelled_labels = ", ".join(
+                _format_seat_label(r["row_label"], r["seat_number"]) for r in held_before_rows
+            )
+            if released > 0:
+                log_activity_in_tx(
+                    conn,
+                    "HOLD_CANCELLED",
+                    f"Hold cancelled — released {released} seat(s): {cancelled_labels}.",
+                    reference_token=target_tokens[0][-10:],
+                    customer_token=customer,
+                    created_at=now_iso,
+                )
+
             conn.execute("COMMIT")
         except ServiceError:
             raise
@@ -711,6 +745,25 @@ def checkout(
                 (booking_id,),
             ).fetchone()
             booking = _fetch_booking_with_items(conn, booking_row)
+
+            labels_summary = ", ".join(booking["seat_labels"])
+            log_activity_in_tx(
+                conn,
+                "PAYMENT_DEMO_COMPLETED",
+                f"Demo payment completed for {booking_ref} (₹{total_amount:,}).",
+                reference_token=booking_ref,
+                customer_token=customer,
+                created_at=now_iso,
+            )
+            log_activity_in_tx(
+                conn,
+                "BOOKING_CONFIRMED",
+                f"Booking {booking_ref} confirmed for seat(s): {labels_summary}.",
+                reference_token=booking_ref,
+                customer_token=customer,
+                created_at=now_iso,
+            )
+
             conn.execute("COMMIT")
 
             return (
@@ -754,8 +807,148 @@ def get_bookings(customer_token: Any, db_path: Optional[Path] = None) -> dict[st
         bookings = [_fetch_booking_with_items(conn, r) for r in rows]
         return {
             "customer_token": customer,
+            "event": config.EVENT_INFO,
             "bookings": bookings,
             "server_time": utc_iso(),
+        }
+    finally:
+        conn.close()
+
+
+def get_analytics(db_path: Optional[Path] = None) -> dict[str, Any]:
+    """Return authoritative live inventory & booking revenue analytics from SQLite."""
+    conn = get_connection(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            now_iso = utc_iso()
+            expire_holds_in_tx(conn, now_iso)
+
+            counts = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_seats,
+                    SUM(CASE WHEN status = 'AVAILABLE' THEN 1 ELSE 0 END) AS available_seats,
+                    SUM(CASE WHEN status = 'HELD' THEN 1 ELSE 0 END) AS held_seats,
+                    SUM(CASE WHEN status = 'SOLD' THEN 1 ELSE 0 END) AS sold_seats
+                FROM seats
+                WHERE event_id = ?
+                """,
+                (config.EVENT_ID,),
+            ).fetchone()
+
+            booking_stats = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS confirmed_bookings_count,
+                    COALESCE(SUM(amount), 0) AS total_revenue
+                FROM bookings
+                WHERE status = 'PAID'
+                """
+            ).fetchone()
+
+            section_rows = conn.execute(
+                """
+                SELECT
+                    s.section,
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN s.status = 'AVAILABLE' THEN 1 ELSE 0 END) AS available,
+                    SUM(CASE WHEN s.status = 'HELD' THEN 1 ELSE 0 END) AS held,
+                    SUM(CASE WHEN s.status = 'SOLD' THEN 1 ELSE 0 END) AS sold,
+                    COALESCE(SUM(CASE WHEN b.status = 'PAID' THEN bi.price ELSE 0 END), 0) AS revenue
+                FROM seats s
+                LEFT JOIN booking_items bi ON bi.seat_id = s.id
+                LEFT JOIN bookings b ON b.id = bi.booking_id
+                WHERE s.event_id = ?
+                GROUP BY s.section
+                """,
+                (config.EVENT_ID,),
+            ).fetchall()
+
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        total_seats = int(counts["total_seats"] or 0)
+        available_seats = int(counts["available_seats"] or 0)
+        held_seats = int(counts["held_seats"] or 0)
+        sold_seats = int(counts["sold_seats"] or 0)
+
+        occupancy_pct = round((sold_seats / total_seats) * 100, 1) if total_seats > 0 else 0.0
+        held_pct = round((held_seats / total_seats) * 100, 1) if total_seats > 0 else 0.0
+
+        section_order = {sec["section"]: i for i, sec in enumerate(config.SEAT_SECTIONS)}
+        sections_out = sorted(
+            [
+                {
+                    "section": r["section"],
+                    "total": int(r["total"] or 0),
+                    "available": int(r["available"] or 0),
+                    "held": int(r["held"] or 0),
+                    "sold": int(r["sold"] or 0),
+                    "revenue": int(r["revenue"] or 0),
+                }
+                for r in section_rows
+            ],
+            key=lambda item: section_order.get(item["section"], 99),
+        )
+
+        return {
+            "event_id": config.EVENT_ID,
+            "server_time": now_iso,
+            "total_seats": total_seats,
+            "available_seats": available_seats,
+            "held_seats": held_seats,
+            "sold_seats": sold_seats,
+            "occupancy_pct": occupancy_pct,
+            "held_pct": held_pct,
+            "confirmed_bookings_count": int(booking_stats["confirmed_bookings_count"] or 0),
+            "total_revenue": int(booking_stats["total_revenue"] or 0),
+            "currency_symbol": config.EVENT_INFO["currency_symbol"],
+            "sections": sections_out,
+        }
+    finally:
+        conn.close()
+
+
+def get_activity(limit: int = 15, db_path: Optional[Path] = None) -> dict[str, Any]:
+    """Return the most recent persistent booking/hold activity records."""
+    safe_limit = max(1, min(int(limit), 50))
+    conn = get_connection(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            now_iso = utc_iso()
+            expire_holds_in_tx(conn, now_iso)
+            rows = conn.execute(
+                """
+                SELECT id, event_type, message, reference_token, customer_label, created_at
+                FROM activity_logs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        activities = [
+            {
+                "id": r["id"],
+                "event_type": r["event_type"],
+                "message": r["message"],
+                "reference_token": r["reference_token"],
+                "customer_label": r["customer_label"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+        return {
+            "server_time": now_iso,
+            "activities": activities,
         }
     finally:
         conn.close()

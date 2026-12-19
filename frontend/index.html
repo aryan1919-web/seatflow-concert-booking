@@ -63,15 +63,15 @@
           <div class="hero-meta">
             <div class="meta-item">
               <span class="meta-label">Venue</span>
-              <span class="meta-value" id="hero-venue">Ahmedabad Arena</span>
+              <span class="meta-value" id="hero-venue">Loading…</span>
             </div>
             <div class="meta-item">
-              <span class="meta-label">Date</span>
-              <span class="meta-value" id="hero-date">Saturday, 21 November 2026</span>
+              <span class="meta-label">Concert Date</span>
+              <span class="meta-value" id="hero-date">Loading…</span>
             </div>
             <div class="meta-item">
               <span class="meta-label">Showtime</span>
-              <span class="meta-value" id="hero-time">6:30 PM IST (Gates open 5:00 PM)</span>
+              <span class="meta-value" id="hero-time">Loading…</span>
             </div>
           </div>
 
@@ -104,17 +104,91 @@
               <span class="art-ticket-live">● LIVE</span>
             </div>
             <div class="art-ticket-title">GMF ’26</div>
-            <div class="art-ticket-sub">AHMEDABAD ARENA • 12 ROWS</div>
+            <div class="art-ticket-sub" id="art-ticket-sub">LOADING EVENT DETAILS…</div>
             <div class="art-ticket-footer">
               <div>
                 <small>VIP FROM</small>
-                <strong>₹4,999</strong>
+                <strong id="art-ticket-vip">—</strong>
               </div>
               <div>
                 <small>HOLD WINDOW</small>
-                <strong>02:00 MIN</strong>
+                <strong id="art-ticket-hold">—</strong>
               </div>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Analytics & Activity Feed -->
+      <div class="insights-grid" aria-label="Live event analytics and activity">
+        <!-- Live Analytics Panel -->
+        <div class="card analytics-card">
+          <div class="card-header insights-header">
+            <div>
+              <h3>Live Analytics</h3>
+              <p class="subtitle">Authoritative counts and demo revenue derived directly from SQLite records.</p>
+            </div>
+            <span class="pill pill-accent" id="analytics-occupancy-pill">0% Occupied</span>
+          </div>
+
+          <div class="analytics-kpis">
+            <div class="kpi-tile">
+              <span class="kpi-label">Total Seats</span>
+              <strong class="kpi-value" id="kpi-total-seats">--</strong>
+            </div>
+            <div class="kpi-tile kpi-available">
+              <span class="kpi-label">Available</span>
+              <strong class="kpi-value" id="kpi-available-seats">--</strong>
+            </div>
+            <div class="kpi-tile kpi-held">
+              <span class="kpi-label">Currently Held</span>
+              <strong class="kpi-value" id="kpi-held-seats">--</strong>
+            </div>
+            <div class="kpi-tile kpi-sold">
+              <span class="kpi-label">Sold</span>
+              <strong class="kpi-value" id="kpi-sold-seats">--</strong>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">Occupancy</span>
+              <strong class="kpi-value" id="kpi-occupancy-pct">--%</strong>
+            </div>
+            <div class="kpi-tile kpi-revenue">
+              <span class="kpi-label">Demo Revenue</span>
+              <strong class="kpi-value" id="kpi-revenue">₹--</strong>
+              <small class="kpi-sub" id="kpi-bookings-count">-- confirmed booking(s)</small>
+            </div>
+          </div>
+
+          <div class="occupancy-bar-wrap" aria-label="Seat inventory distribution">
+            <div class="occupancy-bar-track">
+              <div class="occ-seg occ-sold" id="occ-bar-sold" style="width: 0%"></div>
+              <div class="occ-seg occ-held" id="occ-bar-held" style="width: 0%"></div>
+              <div class="occ-seg occ-available" id="occ-bar-available" style="width: 0%"></div>
+            </div>
+            <div class="occupancy-bar-legend">
+              <span><i class="occ-dot occ-sold"></i> Sold</span>
+              <span><i class="occ-dot occ-held"></i> Held</span>
+              <span><i class="occ-dot occ-available"></i> Available</span>
+            </div>
+          </div>
+
+          <div class="section-breakdown" id="analytics-sections">
+            <span class="subtitle">Loading section metrics…</span>
+          </div>
+        </div>
+
+        <!-- Booking Activity Feed -->
+        <div class="card activity-card">
+          <div class="card-header insights-header">
+            <div>
+              <h3>Recent Activity Feed</h3>
+              <p class="subtitle">Transactional log of holds, cancellations, expirations &amp; bookings.</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btn-refresh-activity" type="button">↻</button>
+          </div>
+
+          <div id="activity-feed-list" class="activity-feed-list">
+            <div class="activity-empty">Loading recent activity…</div>
           </div>
         </div>
       </div>
@@ -341,7 +415,7 @@
         </div>
 
         <h2 id="modal-title">Complete Your Reservation</h2>
-        <p class="subtitle">The Grand Music Festival 2026 • Ahmedabad Arena</p>
+        <p class="subtitle" id="modal-event-subtitle">Loading event details…</p>
 
         <div class="modal-hold-timer">
           <span>Hold expires in</span>
@@ -414,7 +488,11 @@
             <strong id="confirm-status">PAID</strong>
           </div>
           <div class="modal-row">
-            <span>Booked At (UTC)</span>
+            <span>Concert Date</span>
+            <strong id="confirm-event-date">—</strong>
+          </div>
+          <div class="modal-row">
+            <span>Booked on</span>
             <span id="confirm-date">—</span>
           </div>
         </div>
@@ -422,16 +500,91 @@
         <div id="idempotent-result-box" class="idempotent-result hidden"></div>
 
         <div class="modal-actions confirmation-actions">
+          <button class="btn btn-primary" id="btn-view-ticket" type="button">
+            View Digital Ticket
+          </button>
           <button class="btn btn-secondary btn-sm" id="btn-test-duplicate" type="button">
             Test Duplicate Checkout
           </button>
           <button class="btn btn-ghost btn-sm" id="btn-success-bookings" type="button">
             View My Bookings
           </button>
-          <button class="btn btn-primary" id="btn-success-done" type="button">
+          <button class="btn btn-ghost btn-sm" id="btn-success-done" type="button">
             Done
           </button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== DIGITAL TICKET MODAL ==================== -->
+  <div id="ticket-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="ticket-modal-title">
+    <div class="modal-card ticket-modal-card">
+      <button class="modal-close no-print" id="btn-close-ticket-modal" type="button" aria-label="Close ticket modal">×</button>
+
+      <div id="printable-ticket" class="digital-ticket">
+        <div class="ticket-demo-ribbon">
+          DEMO DIGITAL TICKET — NOT A REAL ADMISSION CREDENTIAL
+        </div>
+
+        <div class="ticket-body">
+          <div class="ticket-main">
+            <div class="ticket-brand-row">
+              <span class="ticket-brand-name">SeatFlow</span>
+              <span class="pill pill-success" id="ticket-status-pill">PAID • DEMO</span>
+            </div>
+
+            <h2 id="ticket-modal-title" class="ticket-event-title">The Grand Music Festival 2026</h2>
+            <p class="ticket-venue-line" id="ticket-venue">—</p>
+
+            <div class="ticket-meta-grid">
+              <div>
+                <span class="ticket-meta-label">Concert Date</span>
+                <strong id="ticket-event-date">—</strong>
+              </div>
+              <div>
+                <span class="ticket-meta-label">Showtime</span>
+                <strong id="ticket-event-time">—</strong>
+              </div>
+              <div>
+                <span class="ticket-meta-label">Booking Reference</span>
+                <code class="ticket-ref" id="ticket-ref">—</code>
+              </div>
+              <div>
+                <span class="ticket-meta-label">Booked on</span>
+                <strong id="ticket-booked-on">—</strong>
+              </div>
+            </div>
+
+            <div class="ticket-seats-table" id="ticket-seats-list"></div>
+
+            <div class="ticket-total-row">
+              <span>Total Paid (Demo — ₹0 real money charged)</span>
+              <strong id="ticket-total-amount">₹0</strong>
+            </div>
+          </div>
+
+          <div class="ticket-stub">
+            <div class="ticket-qr-wrap" id="ticket-qr-container" aria-label="Demo QR representation"></div>
+            <div class="ticket-qr-label">
+              <strong>Demo QR Code</strong>
+              <span>Simulated representation only. Not valid for real venue entry.</span>
+            </div>
+            <code class="ticket-stub-ref" id="ticket-stub-ref">—</code>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-actions ticket-actions no-print">
+        <button class="btn btn-secondary" id="btn-download-ticket" type="button">
+          ⬇ Download Ticket
+        </button>
+        <button class="btn btn-primary" id="btn-print-ticket" type="button">
+          🖨 Print / Save PDF
+        </button>
+        <button class="btn btn-ghost" id="btn-ticket-done" type="button">
+          Close
+        </button>
       </div>
     </div>
   </div>

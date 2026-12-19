@@ -167,6 +167,15 @@ class SeatFlowHandler(BaseHTTPRequestHandler):
             elif path == "/api/bookings":
                 token = self._get_customer_token_from_request(query)
                 self._send_json(200, service.get_bookings(token, self.db_path))
+            elif path == "/api/analytics":
+                self._send_json(200, service.get_analytics(self.db_path))
+            elif path == "/api/activity":
+                raw_limit = query.get("limit", ["15"])[0]
+                try:
+                    limit = int(raw_limit)
+                except ValueError:
+                    raise service.ServiceError(400, "limit must be an integer.", "INVALID_LIMIT")
+                self._send_json(200, service.get_activity(limit, self.db_path))
             else:
                 self._send_error_json(404, f"Endpoint not found: GET {path}", "NOT_FOUND")
         except service.ServiceError as exc:

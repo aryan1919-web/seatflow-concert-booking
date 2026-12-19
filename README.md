@@ -2,13 +2,13 @@
 
 > **Your seat. Your moment.**
 
-A full-stack concert ticket booking platform built with **zero external runtime dependencies** to demonstrate atomic seat holds, automatic hold expiration, double-booking prevention, idempotent demo checkout, and session reconnection.
+A full-stack concert ticket booking platform built with **zero external runtime dependencies** to demonstrate atomic seat holds, automatic hold expiration, double-booking prevention, idempotent demo checkout, printable digital tickets, live SQLite-derived analytics, transactional activity logging, and session reconnection.
 
 ---
 
 ## Project Overview
 
-**SeatFlow** showcases ticket booking for **The Grand Music Festival 2026** at **Ahmedabad Arena** with a live, database-backed 12 × 16 seating map (192 seats across **VIP**, **Premium**, and **Standard** tiers). All seat availability, holds, expirations, and booking confirmations are enforced strictly by the backend and SQLite database — never by frontend state alone.
+**SeatFlow** showcases ticket booking for **The Grand Music Festival 2026** at **Ahmedabad Arena** (**Saturday, 26 December 2026 • 6:30 PM IST**) with a live, database-backed 12 × 16 seating map (192 seats across **VIP**, **Premium**, and **Standard** tiers). All seat availability, holds, expirations, analytics, and booking confirmations are enforced strictly by the backend and SQLite database — never by hardcoded frontend state.
 
 ---
 
@@ -26,9 +26,13 @@ Required deliverables:
 
 - **Modern Event-Ticketing UI**: Clean light theme, navy typography, purple/indigo accents, CSS concert hero artwork, responsive desktop & mobile layout.
 - **Database-Driven Seat Map**: 12 rows (`A–L`) × 16 seats per row = 192 seats across **VIP** (`₹4,999`), **Premium** (`₹2,999`), and **Standard** (`₹1,499`), complete with center aisle, stage arc, section labels, live counters, and legend.
+- **Dynamic Event Metadata**: Event name, venue, concert date (`Saturday, 26 December 2026`), and showtime are loaded from the backend everywhere (Hero, Payment Modal, My Bookings, and Digital Ticket).
 - **Atomic Seat Holds**: `BEGIN IMMEDIATE` SQLite transaction ensures either *all* selected seats are held or *none* are. Overlapping requests return `HTTP 409 Conflict`.
 - **Automatic Hold Expiration**: Authoritative UTC expiry timestamps (`held_until`) stored in SQLite (`120s` default TTL). Both a lightweight background cleanup thread and pre-operation sweeps release expired seats back to `AVAILABLE` even if the user closes their browser.
-- **Safe Demo Checkout & Idempotency**: Validates hold existence, ownership, active state, and expiry before atomically transitioning seats `HELD → SOLD`. Duplicate checkout requests return the exact same booking (`HTTP 200`, `idempotent_replay: true`) without creating duplicates.
+- **Safe Demo Checkout & Idempotency**: Validates hold existence, ownership, active state, and expiry before atomically transitioning seats `HELD → SOLD`. Duplicate checkout requests return the exact same booking (`HTTP 200`, `idempotent_replay: true`) without creating duplicates. Reusing an idempotency key for a different hold returns `HTTP 409`.
+- **Digital Tickets (Demo)**: After checkout (and from **My Bookings**), customers can open a perforated digital ticket showing booking reference, concert date/time/venue, **Booked on** timestamp, seats/sections/prices, a deterministic **Demo QR representation** (clearly labelled *not a real admission credential*), **Print / Save PDF**, and standalone **Download Ticket (`.html`)**.
+- **Live Analytics Panel**: Authoritative inventory counts (`total`, `available`, `held`, `sold`), occupancy percentage, section breakdown, and confirmed demo revenue computed directly from SQLite `seats`, `bookings`, and `booking_items` tables.
+- **Transactional Booking Activity Feed**: Persistent SQLite log (`activity_logs`) capturing `HOLD_CREATED`, `HOLD_CANCELLED`, `HOLD_EXPIRED`, `PAYMENT_DEMO_COMPLETED`, and `BOOKING_CONFIRMED` inside the same transaction as the underlying mutation — rolled-back failures never produce phantom log rows.
 - **Session Persistence & Reconnection**: Customer token stored in `localStorage` restores active holds, synced countdown timer, and booking history across page refreshes.
 - **Built-in Multi-Session Tester**: **My Account** includes a quick switcher between **Customer A**, **Customer B**, and random guests so evaluators can test seat contention immediately (incognito windows also work identically).
 
@@ -47,37 +51,37 @@ Required deliverables:
 
 ## Architecture
 
-```
-Browser (HTML/CSS/JS SPA)
-   │  Polls live seat map every 5s
-   │  Stores customer_token in localStorage
-   │  Sends Idempotency-Key on checkout
-   ▼
-Python ThreadingHTTPServer (backend/server.py)
-   ├── Static File Server (frontend/)
-   ├── REST API (/api/*) ──► Booking Service (backend/service.py)
-   └── Background ExpiryWorker (daemon thread, every 5s)
-                                   │
-                                   ▼
-                     SQLite Database (data/seatflow.db)
-                     • WAL mode + busy_timeout = 5000ms
-                     • BEGIN IMMEDIATE write transactions
-                     • UTC ISO-8601 timestamps
-                     • UNIQUE & CHECK constraints
+```mermaid
+flowchart TD
+    Browser["Browser SPA (HTML / CSS / Vanilla JS)\nlocalStorage customer_token • 5s polling • Print/Download Ticket"]
+    Server["Python ThreadingHTTPServer (backend/server.py)\nREST API (/api/*) + Static Assets"]
+    Service["Booking Service (backend/service.py)\nAtomic Hold • Cancel • Checkout • Analytics • Activity"]
+    Worker["ExpiryWorker Daemon Thread\nRuns every 5s"]
+    DB[("SQLite Database (data/seatflow.db)\nWAL Mode • busy_timeout=5000ms • BEGIN IMMEDIATE")]
+
+    Browser -->|"HTTP JSON / Idempotency-Key"| Server
+    Server --> Service
+    Service -->|"Atomic Transactions"| DB
+    Worker -->|"Pre-emptive Expiry Sweep"| DB
 ```
 
-### Seat State Lifecycle
+### Seat State Transition Diagram
 
-- `AVAILABLE` → `HELD` (atomic `POST /api/holds`, assigns `hold_token` + `held_until`)
-- `HELD` → `AVAILABLE` (automatic expiration or `POST /api/holds/cancel`)
-- `HELD` → `SOLD` (atomic `POST /api/checkout`, links `booking_id`)
-- `SOLD` is **terminal** — a sold seat can never transition back to `AVAILABLE`.
+```mermaid
+stateDiagram-v2
+    [*] --> AVAILABLE : Initialized on startup
+    AVAILABLE --> HELD : POST /api/holds (atomic, UTC TTL = 120s)
+    HELD --> AVAILABLE : TTL expired (ExpiryWorker / pre-op sweep)
+    HELD --> AVAILABLE : POST /api/holds/cancel (owner only)
+    HELD --> SOLD : POST /api/checkout (valid hold + idempotent demo pay)
+    SOLD --> [*] : Terminal state (never reverts)
+```
 
 ---
 
-## Database Schema
+## Database Schema, Constraints & Transactions
 
-Auto-initialized on first startup in `data/seatflow.db` (ignored by Git):
+Auto-initialized on first startup in `data/seatflow.db` (ignored by Git). Existing databases automatically gain new tables via `CREATE TABLE IF NOT EXISTS`.
 
 1. **`seats`**
    - `id` (PK), `event_id`, `section`, `row_label`, `seat_number`, `price`, `status` (`CHECK IN ('AVAILABLE','HELD','SOLD')`), `hold_token`, `held_until`, `booking_id` (FK → `bookings.id`)
@@ -87,24 +91,106 @@ Auto-initialized on first startup in `data/seatflow.db` (ignored by Git):
    - Index: `idx_bookings_customer_token`
 3. **`booking_items`**
    - `id` (PK), `booking_id` (FK → `bookings.id`), `seat_id` (`UNIQUE`, FK → `seats.id`), `price`
-   - The `UNIQUE(seat_id)` constraint guarantees at the database engine level that no seat can ever belong to two bookings.
-4. **`hold_records`** *(lightweight audit table)*
+   - The `UNIQUE(seat_id)` constraint guarantees at the database engine level that no seat can ever belong to two bookings even if application logic were bypassed.
+4. **`hold_records`** *(hold lifecycle tracking)*
    - `hold_token` (PK), `customer_token`, `expires_at`, `status` (`ACTIVE`/`EXPIRED`/`CANCELLED`/`COMPLETED`), `created_at`
-   - Allows the API to deterministically distinguish an **expired hold (`HTTP 410 Gone`)** from a **non-existent hold (`HTTP 404 Not Found`)** even after background cleanup runs.
+   - Enables deterministic **`HTTP 410 Gone`** (expired/cancelled hold) vs **`HTTP 404 Not Found`** (unknown hold) responses even after background cleanup runs.
+5. **`activity_logs`** *(transactional audit feed)*
+   - `id` (PK), `event_type` (`CHECK IN ('HOLD_CREATED','HOLD_CANCELLED','HOLD_EXPIRED','BOOKING_CONFIRMED','PAYMENT_DEMO_COMPLETED')`), `message`, `reference_token`, `customer_label` (masked suffix), `created_at`
+   - Index: `idx_activity_logs_created_at`
+
+### Transaction Guarantees
+
+- **`isolation_level=None`** with explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` ensures write serialization in SQLite and prevents read-then-write races.
+- **`PRAGMA busy_timeout = 5000`** lets concurrent threads wait cleanly instead of failing immediately with `database is locked`.
+- **Conditional updates** (`WHERE status = 'AVAILABLE'` for holds, `WHERE status = 'HELD' AND hold_token = ?` for checkout) verify exact `rowcount` before committing.
+- **Transactional activity logging** writes `activity_logs` rows inside the exact same transaction as seat mutations so rolled-back conflicts leave zero phantom records.
+- **UTC ISO-8601 timestamps** make hold expiry server-authoritative regardless of client timezone or clock skew.
 
 ---
 
-## API Endpoints
+## API Endpoints & Examples
 
 | Method | Endpoint | Description | Status Codes |
 | --- | --- | --- | --- |
 | `GET` | `/api/health` | Application health, DB status, total seats, hold TTL | `200` |
-| `GET` | `/api/seats` | Full seating map, section metadata, live summary (`?customer_token=` optional) | `200` |
+| `GET` | `/api/seats` | Full seating map, event metadata, section metadata, live summary | `200` |
 | `POST` | `/api/holds` | Atomically hold `seat_ids` for `customer_token` (120s UTC TTL) | `201`, `400`, `404`, `409` |
 | `GET` | `/api/holds/current` | Retrieve active hold for the current customer (reconnect recovery) | `200`, `400` |
-| `POST` | `/api/holds/cancel` | Cancel active hold and release seats immediately | `200`, `400`, `404`, `409` |
-| `POST` | `/api/checkout` | Confirm active hold → `PAID` demo booking (idempotent via `idempotency_key` / `Idempotency-Key` header) | `201`, `200` (replay), `400`, `404`, `409`, `410` |
-| `GET` | `/api/bookings` | Retrieve booking history for `customer_token` | `200`, `400` |
+| `POST` | `/api/holds/cancel` | Cancel active hold (owner only) and release seats immediately | `200`, `400`, `404`, `409` |
+| `POST` | `/api/checkout` | Confirm active hold → `PAID` demo booking (idempotent) | `201`, `200` (replay), `400`, `404`, `409`, `410` |
+| `GET` | `/api/bookings` | Retrieve booking history + event metadata for `customer_token` | `200`, `400` |
+| `GET` | `/api/analytics` | Authoritative seat counts, occupancy %, section stats, demo revenue | `200` |
+| `GET` | `/api/activity` | Recent transactional hold/booking activity (`?limit=1..50`) | `200`, `400` |
+
+### Example: Hold Seats (`POST /api/holds`)
+
+Request:
+```json
+{
+  "seat_ids": [1, 2],
+  "customer_token": "custA-9f12ab34cd56"
+}
+```
+
+Response (`201 Created`):
+```json
+{
+  "hold_token": "hold-3f2b...",
+  "customer_token": "custA-9f12ab34cd56",
+  "held_until": "2026-12-19T07:32:00.123456Z",
+  "ttl_seconds": 120,
+  "seat_labels": ["A1", "A2"],
+  "total_amount": 9998
+}
+```
+
+### Example: Checkout (`POST /api/checkout`)
+
+Request (with optional `Idempotency-Key` header):
+```json
+{
+  "hold_token": "hold-3f2b...",
+  "customer_token": "custA-9f12ab34cd56",
+  "idempotency_key": "idem-a1b2c3d4"
+}
+```
+
+Response (`201 Created` on first request, `200 OK` with `"idempotent_replay": true` on retry):
+```json
+{
+  "booking": {
+    "booking_reference": "SF-8A4C1E2B",
+    "status": "PAID",
+    "payment_mode": "DEMO",
+    "amount": 9998,
+    "seat_labels": ["A1", "A2"],
+    "created_at": "2026-12-19T07:30:22.000000Z"
+  },
+  "idempotent_replay": false,
+  "message": "Demo payment confirmed. Your seats are officially booked!"
+}
+```
+
+### Example: Live Analytics (`GET /api/analytics`)
+
+Response (`200 OK`):
+```json
+{
+  "total_seats": 192,
+  "available_seats": 180,
+  "held_seats": 0,
+  "sold_seats": 12,
+  "occupancy_pct": 6.2,
+  "held_pct": 0.0,
+  "confirmed_bookings_count": 1,
+  "total_revenue": 41988,
+  "currency_symbol": "₹",
+  "sections": [
+    { "section": "VIP", "total": 48, "available": 42, "held": 0, "sold": 6, "revenue": 29994 }
+  ]
+}
+```
 
 ---
 
@@ -113,8 +199,8 @@ Auto-initialized on first startup in `data/seatflow.db` (ignored by Git):
 No external packages or build tools are required. Only **Python 3.10+** is needed.
 
 ```bash
-git clone <YOUR_PUBLIC_REPO_URL>
-cd tech_ahir_project
+git clone https://github.com/aryan1919-web/seatflow-concert-booking.git
+cd seatflow-concert-booking
 ```
 
 ---
@@ -146,42 +232,50 @@ Optional environment variables:
 
 ### Automated Test Suite
 
-Run the end-to-end tests (includes a 12-thread concurrent seat-hold race, automatic expiry verification, idempotent checkout replays, rollback verification, and DB uniqueness enforcement):
+Run all 13 end-to-end tests (temporary SQLite databases per test; covers 12-thread and 20-thread concurrent races, automatic expiration, direct expired-checkout rejection, cross-customer cancel blocking, idempotency replay and key-reuse conflict, live analytics accuracy, transactional activity feed, reconnection, and raw SQL uniqueness enforcement):
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
+### Frontend JavaScript Syntax Check
+
+```bash
+node --check frontend/app.js
+```
+
 ### Manual Evaluation Checklist
 
-1. **TEST 1 — Availability**: Open `http://127.0.0.1:8000` and verify the 12 × 16 seat map loads from SQLite with free (green) and pre-seeded sold (grey) seats.
-2. **TEST 2 — Atomic Hold**: Select 3 green seats and click **Hold Selected Seats**. Seats turn purple and the 2-minute countdown begins.
-3. **TEST 3 — Conflict Rejection**: Open an incognito window (or switch to **Customer B** under **My Account**). Those 3 seats appear orange and cannot be held. Direct API calls overlapping them return `HTTP 409 Conflict`.
-4. **TEST 4 — Auto Expiration**: Let the hold timer expire (or close the browser tab for 2 minutes). The background worker releases the seats back to `AVAILABLE` (green).
-5. **TEST 5 — Checkout**: Hold seats, click **Continue to Payment**, and click **Confirm Demo Payment**. Seats become `SOLD` (grey) and a booking reference (`SF-...`) is issued.
-6. **TEST 6 — Duplicate Checkout Protection**: Click **Test Duplicate Checkout** in the confirmation modal. The server returns `HTTP 200` with `idempotent_replay: true` and the exact same booking reference.
-7. **TEST 7 — Reconnection**: Refresh the browser page. Active holds, countdown, and **My Bookings** history are restored directly from the backend database.
+1. **Availability**: Open `http://127.0.0.1:8000` and verify the 12 × 16 seat map, concert date (`Saturday, 26 December 2026`), and Live Analytics load from SQLite.
+2. **Atomic Hold**: Select 3 green seats and click **Hold Selected Seats**. Seats turn purple, countdown starts, and `HOLD_CREATED` appears in Recent Activity.
+3. **Conflict Rejection**: Switch to **Customer B** under **My Account** (or open an incognito window). Those 3 seats appear orange and cannot be held (`HTTP 409`).
+4. **Auto Expiration**: Let the hold timer expire (or close the tab for 2 minutes). The background worker releases seats to `AVAILABLE` and logs `HOLD_EXPIRED`.
+5. **Checkout & Digital Ticket**: Hold seats, complete **Demo Payment**, then click **View Digital Ticket** to inspect the demo QR pass, print/save PDF, or download `.html`.
+6. **Duplicate Checkout Protection**: Click **Test Duplicate Checkout** in the confirmation modal — server returns `HTTP 200` with `idempotent_replay: true` and the exact same booking reference.
+7. **Reconnection**: Refresh the browser page — active holds, countdown, analytics, activity feed, and **My Bookings** (distinguishing **Concert Date** from **Booked on**) restore from the server.
 
 ---
 
 ## Assumptions and Limitations
 
 - **Demo Scope**: Payment is strictly simulated (**DEMO PAYMENT**) — no real money is charged and no external payment gateway is integrated.
+- **Demo Digital Ticket QR**: The SVG QR graphic is a deterministic visual representation generated locally from the booking reference and seats. It is **not** a real venue admission credential.
 - **No External Auth**: Customer identity uses a browser-stored `customer_token` UUID rather than OAuth/JWT login.
-- **Pre-seeded Sold Seats**: 12 sample seats are marked `SOLD` on first startup (linked to demo booking `SF-DEMO-0001`) so evaluators can immediately see all seat states.
-- **Single-Node SQLite**: SQLite with WAL mode and `BEGIN IMMEDIATE` is ideal for a single-node demo and handles local multi-threaded contention cleanly, **not** 500,000 concurrent internet users. See the production design note below.
+- **Pre-seeded Sold Seats**: 12 sample seats are marked `SOLD` on first startup (linked to demo booking `SF-DEMO-0001`) so evaluators can immediately see all seat states and real DB-derived revenue.
+- **Single-Node SQLite**: Ideal for a portable local demo, **not** for 500,000 concurrent internet users (see below).
 
 ---
 
 ## AI Tool Usage
 
-Built with AI assistance (Antigravity) during a timed 60-minute full-stack development challenge to design the SQLite schema, atomic transaction logic, `ThreadingHTTPServer` backend, responsive SeatFlow UI, automated race-condition test suite, and documentation. All backend logic, endpoints, and concurrency tests were executed and verified locally against the running server.
+Built and refined with AI assistance (Antigravity) during a timed full-stack development challenge to implement the SQLite schema, atomic transaction logic, `ThreadingHTTPServer` backend, responsive SeatFlow UI, digital ticket modal, live analytics, activity feed, automated race-condition tests, and documentation. All tests and live endpoints were executed and verified locally.
 
 ---
 
 ## Design Note: Scaling to 50,000 Seats and 500,000 Users
 
-> **Important:** The runnable demo in this repository uses **single-node SQLite** for portability and zero-dependency local evaluation. SQLite is **not** intended for 500,000 concurrent users. Below is the proposed production architecture for handling **50,000 seats** and **500,000 users arriving within the first ten minutes**:
+> **Important — Local SQLite Demo vs. Proposed Production Architecture:**  
+> This runnable demo intentionally uses **single-node SQLite** for zero-dependency portability and easy local evaluation. SQLite serializes writes on one file and cannot scale to 500,000 concurrent internet users across multiple servers. In production, the system would replace SQLite with the distributed architecture described below:
 
 - **1. TRAFFIC MANAGEMENT:** Use a virtual waiting room, rate limiting, admission control, and load-balanced stateless application servers to manage the initial burst of 500,000 users.
 - **2. SEAT INVENTORY:** Use a partitioned, highly available PostgreSQL database with event and seat identifiers. Maintain an authoritative inventory rather than trusting cached seat availability.

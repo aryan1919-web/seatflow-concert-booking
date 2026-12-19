@@ -24,7 +24,8 @@ EVENT_INFO = {
     "name": "The Grand Music Festival 2026",
     "venue": "Ahmedabad Arena",
     "city": "Ahmedabad, India",
-    "date": "Saturday, 21 November 2026",
+    "date": "Saturday, 26 December 2026",
+    "short_date": "26 Dec 2026",
     "time": "6:30 PM IST (Gates open 5:00 PM)",
     "description": (
         "An unforgettable night of live stadium acoustics, headline performances, "

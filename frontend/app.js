@@ -24,7 +24,10 @@
     selectedIds: new Set(),
     activeHold: null, // { hold_token, held_until, seats, total_amount, ... }
     bookings: [],
+    analytics: null,
+    activities: [],
     lastConfirmedBooking: null,
+    currentTicketBooking: null,
     pendingIdempotencyKey: null,
     pollTimer: null,
     countdownTimer: null,
@@ -220,11 +223,7 @@
     }
 
     if (res.data.event) {
-      document.getElementById("hero-event-name").textContent = res.data.event.name;
-      document.getElementById("hero-event-desc").textContent = res.data.event.description;
-      document.getElementById("hero-venue").textContent = res.data.event.venue;
-      document.getElementById("hero-date").textContent = res.data.event.date;
-      document.getElementById("hero-time").textContent = res.data.event.time;
+      applyEventMetadata(res.data.event);
     }
 
     if (syncEl) {
@@ -235,6 +234,49 @@
     renderStats();
     renderSeatMap();
     renderSummary();
+  }
+
+  function applyEventMetadata(ev) {
+    if (!ev) return;
+    state.event = ev;
+    const setText = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && val !== undefined && val !== null) el.textContent = val;
+    };
+    setText("hero-event-name", ev.name);
+    setText("hero-event-desc", ev.description);
+    setText("hero-venue", ev.venue);
+    setText("hero-date", ev.date);
+    setText("hero-time", ev.time);
+    setText("modal-event-subtitle", `${ev.name} • ${ev.venue} • ${ev.date}`);
+    setText("art-ticket-sub", `${ev.venue.toUpperCase()} • ${(ev.short_date || ev.date).toUpperCase()}`);
+    if (state.sections.length) {
+      const vip = state.sections.find((s) => s.section === "VIP") || state.sections[0];
+      if (vip) setText("art-ticket-vip", formatINR(vip.price));
+    }
+    const mins = Math.floor(state.holdTtlSeconds / 60);
+    const secs = state.holdTtlSeconds % 60;
+    setText("art-ticket-hold", `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")} MIN`);
+  }
+
+  async function loadAnalytics(silent = false) {
+    const res = await apiFetch("/api/analytics");
+    if (!res.ok) {
+      if (!silent) showToast(res.data.error || "Failed to load live analytics.", "error");
+      return;
+    }
+    state.analytics = res.data;
+    renderAnalytics();
+  }
+
+  async function loadActivity(silent = false) {
+    const res = await apiFetch("/api/activity?limit=15");
+    if (!res.ok) {
+      if (!silent) showToast(res.data.error || "Failed to load activity feed.", "error");
+      return;
+    }
+    state.activities = res.data.activities || [];
+    renderActivity();
   }
 
   async function loadCurrentHold(silent = false) {
@@ -266,12 +308,21 @@
       if (!silent) showToast(res.data.error || "Failed to load bookings.", "error");
       return;
     }
+    if (res.data.event) {
+      applyEventMetadata(res.data.event);
+    }
     state.bookings = res.data.bookings || [];
     renderBookings();
   }
 
   async function refreshAll(silent = true) {
-    await Promise.all([loadSeats(silent), loadCurrentHold(silent), loadBookings(silent)]);
+    await Promise.all([
+      loadSeats(silent),
+      loadCurrentHold(silent),
+      loadBookings(silent),
+      loadAnalytics(silent),
+      loadActivity(silent),
+    ]);
   }
 
   // -------------------- Rendering --------------------
@@ -279,6 +330,86 @@
     document.getElementById("stat-available").textContent = state.summary.available ?? 0;
     document.getElementById("stat-held").textContent = state.summary.held ?? 0;
     document.getElementById("stat-sold").textContent = state.summary.sold ?? 0;
+  }
+
+  function renderAnalytics() {
+    const a = state.analytics;
+    if (!a) return;
+
+    const total = Number(a.total_seats || 0);
+    const available = Number(a.available_seats || 0);
+    const held = Number(a.held_seats || 0);
+    const sold = Number(a.sold_seats || 0);
+    const occPct = Number(a.occupancy_pct || 0);
+    const heldPct = Number(a.held_pct || 0);
+    const availPct = Math.max(0, 100 - occPct - heldPct);
+
+    document.getElementById("kpi-total-seats").textContent = total;
+    document.getElementById("kpi-available-seats").textContent = available;
+    document.getElementById("kpi-held-seats").textContent = held;
+    document.getElementById("kpi-sold-seats").textContent = sold;
+    document.getElementById("kpi-occupancy-pct").textContent = `${occPct.toFixed(1)}%`;
+    document.getElementById("kpi-revenue").textContent = formatINR(a.total_revenue || 0);
+    document.getElementById("kpi-bookings-count").textContent =
+      `${a.confirmed_bookings_count || 0} confirmed booking(s)`;
+    document.getElementById("analytics-occupancy-pill").textContent = `${occPct.toFixed(1)}% Occupied`;
+
+    document.getElementById("occ-bar-sold").style.width = `${occPct}%`;
+    document.getElementById("occ-bar-held").style.width = `${heldPct}%`;
+    document.getElementById("occ-bar-available").style.width = `${availPct}%`;
+
+    const sectionsWrap = document.getElementById("analytics-sections");
+    if (sectionsWrap && Array.isArray(a.sections)) {
+      sectionsWrap.innerHTML = a.sections
+        .map(
+          (sec) => `
+          <div class="sec-metric">
+            <strong>${escapeHtml(sec.section)}</strong>
+            <span>${sec.sold}/${sec.total} sold • ${sec.held} held</span>
+            <span>Revenue: ${formatINR(sec.revenue)}</span>
+          </div>
+        `
+        )
+        .join("");
+    }
+  }
+
+  function formatActivityLabel(eventType) {
+    const map = {
+      HOLD_CREATED: "Hold Created",
+      HOLD_CANCELLED: "Hold Cancelled",
+      HOLD_EXPIRED: "Hold Expired",
+      PAYMENT_DEMO_COMPLETED: "Demo Payment",
+      BOOKING_CONFIRMED: "Booking Confirmed",
+    };
+    return map[eventType] || eventType;
+  }
+
+  function renderActivity() {
+    const listEl = document.getElementById("activity-feed-list");
+    if (!listEl) return;
+
+    if (!state.activities.length) {
+      listEl.innerHTML = `<div class="activity-empty">No booking activity recorded yet.</div>`;
+      return;
+    }
+
+    listEl.innerHTML = state.activities
+      .map(
+        (item) => `
+        <div class="activity-item">
+          <div class="activity-item-top">
+            <span class="activity-badge badge-${escapeHtml(item.event_type)}">${escapeHtml(formatActivityLabel(item.event_type))}</span>
+            <span class="activity-time">${escapeHtml(formatDateUtc(item.created_at))}</span>
+          </div>
+          <div class="activity-message">${escapeHtml(item.message)}</div>
+          <div class="activity-meta">
+            Actor: ${escapeHtml(item.customer_label || "System")}${item.reference_token ? ` • Ref: ${escapeHtml(item.reference_token)}` : ""}
+          </div>
+        </div>
+      `
+      )
+      .join("");
   }
 
   function renderSeatMap() {
@@ -541,17 +672,29 @@
       return;
     }
 
+    const ev = state.event || {
+      name: "The Grand Music Festival 2026",
+      venue: "Ahmedabad Arena",
+      date: "Loading…",
+      time: "",
+    };
+
     listEl.innerHTML = state.bookings
       .map(
-        (b) => `
+        (b, idx) => `
         <div class="booking-card">
           <div>
             <div class="booking-top-line">
               <span class="booking-ref">${escapeHtml(b.booking_reference)}</span>
               <span class="pill pill-success">${escapeHtml(b.status)} • DEMO</span>
             </div>
+            <div class="booking-concert-line">
+              ${escapeHtml(ev.name)} • ${escapeHtml(ev.venue)}
+            </div>
             <div class="booking-meta-line">
-              The Grand Music Festival 2026 • Ahmedabad Arena • ${escapeHtml(formatDateUtc(b.created_at))}
+              Concert: <strong>${escapeHtml(ev.date)}${ev.time ? ` • ${escapeHtml(ev.time)}` : ""}</strong>
+              <br />
+              Booked on: ${escapeHtml(formatDateUtc(b.created_at))}
             </div>
             <div class="booking-seat-chips">
               ${(b.seats || [])
@@ -560,6 +703,11 @@
                     `<span class="seat-chip-tag">${escapeHtml(s.label)} (${escapeHtml(s.section)} • ${formatINR(s.price)})</span>`
                 )
                 .join("")}
+            </div>
+            <div class="booking-card-actions">
+              <button class="btn btn-secondary btn-sm btn-open-ticket" type="button" data-booking-idx="${idx}">
+                🎫 View Digital Ticket
+              </button>
             </div>
           </div>
           <div class="booking-amount-col">
@@ -570,6 +718,195 @@
       `
       )
       .join("");
+
+    listEl.querySelectorAll(".btn-open-ticket").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const booking = state.bookings[Number(btn.dataset.bookingIdx)];
+        if (booking) openTicketModal(booking);
+      });
+    });
+  }
+
+  // -------------------- Digital Ticket & Demo QR --------------------
+  function generateDemoQrSvg(seedText, size = 148) {
+    // Deterministic 21x21 pseudo-QR SVG with standard 7x7 finder corners.
+    // Explicitly a visual DEMO representation — NOT a real scannable admission credential.
+    const cells = 21;
+    let hash = 2166136261;
+    for (let i = 0; i < seedText.length; i++) {
+      hash ^= seedText.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+
+    const nextBit = () => {
+      hash ^= hash << 13;
+      hash ^= hash >>> 17;
+      hash ^= hash << 5;
+      return (hash >>> 0) & 1;
+    };
+
+    const isFinder = (r, c) =>
+      (r < 7 && c < 7) || (r < 7 && c >= cells - 7) || (r >= cells - 7 && c < 7);
+
+    const drawFinder = (r0, c0) => {
+      const parts = [];
+      parts.push(`<rect x="${c0}" y="${r0}" width="7" height="7" fill="#0f172a"/>`);
+      parts.push(`<rect x="${c0 + 1}" y="${r0 + 1}" width="5" height="5" fill="#ffffff"/>`);
+      parts.push(`<rect x="${c0 + 2}" y="${r0 + 2}" width="3" height="3" fill="#0f172a"/>`);
+      return parts.join("");
+    };
+
+    const rects = [
+      `<rect x="0" y="0" width="${cells}" height="${cells}" fill="#ffffff"/>`,
+      drawFinder(0, 0),
+      drawFinder(0, cells - 7),
+      drawFinder(cells - 7, 0),
+    ];
+
+    for (let r = 0; r < cells; r++) {
+      for (let c = 0; c < cells; c++) {
+        if (isFinder(r, c)) continue;
+        // Keep 1-cell quiet zone around finder patterns
+        const nearTopLeft = r < 8 && c < 8;
+        const nearTopRight = r < 8 && c >= cells - 8;
+        const nearBottomLeft = r >= cells - 8 && c < 8;
+        if (nearTopLeft || nearTopRight || nearBottomLeft) continue;
+
+        if (r === 6 || c === 6) {
+          if ((r + c) % 2 === 0) {
+            rects.push(`<rect x="${c}" y="${r}" width="1" height="1" fill="#0f172a"/>`);
+          }
+          continue;
+        }
+        if (nextBit() === 1) {
+          rects.push(`<rect x="${c}" y="${r}" width="1" height="1" fill="#0f172a"/>`);
+        }
+      }
+    }
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -1 ${cells + 2} ${cells + 2}" width="${size}" height="${size}" role="img" aria-label="Demo QR representation">${rects.join("")}</svg>`;
+  }
+
+  function openTicketModal(booking) {
+    if (!booking) return;
+    state.currentTicketBooking = booking;
+    const ev = state.event || {
+      id: "grand-music-fest-2026",
+      name: "The Grand Music Festival 2026",
+      venue: "Ahmedabad Arena",
+      date: "Saturday, 26 December 2026",
+      time: "6:30 PM IST (Gates open 5:00 PM)",
+    };
+
+    document.getElementById("ticket-modal-title").textContent = ev.name;
+    document.getElementById("ticket-venue").textContent = ev.venue;
+    document.getElementById("ticket-event-date").textContent = ev.date;
+    document.getElementById("ticket-event-time").textContent = ev.time;
+    document.getElementById("ticket-ref").textContent = booking.booking_reference;
+    document.getElementById("ticket-stub-ref").textContent = booking.booking_reference;
+    document.getElementById("ticket-booked-on").textContent = formatDateUtc(booking.created_at);
+    document.getElementById("ticket-status-pill").textContent = `${booking.status} • DEMO`;
+    document.getElementById("ticket-total-amount").textContent = formatINR(booking.amount);
+
+    const seatsHtml = (booking.seats || [])
+      .map(
+        (s) => `
+        <div class="ticket-seat-row">
+          <span><strong>Seat ${escapeHtml(s.label)}</strong> • ${escapeHtml(s.section)} (Row ${escapeHtml(s.row_label)})</span>
+          <strong>${formatINR(s.price)}</strong>
+        </div>
+      `
+      )
+      .join("");
+    document.getElementById("ticket-seats-list").innerHTML = seatsHtml;
+
+    const qrSeed = `DEMO|${ev.id}|${booking.booking_reference}|${(booking.seat_labels || []).join(",")}`;
+    document.getElementById("ticket-qr-container").innerHTML = generateDemoQrSvg(qrSeed, 150);
+
+    document.getElementById("ticket-modal").classList.remove("hidden");
+  }
+
+  function closeTicketModal() {
+    const modal = document.getElementById("ticket-modal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  function downloadDigitalTicket() {
+    const booking = state.currentTicketBooking;
+    if (!booking) return;
+    const ev = state.event || {
+      id: "grand-music-fest-2026",
+      name: "The Grand Music Festival 2026",
+      venue: "Ahmedabad Arena",
+      date: "Saturday, 26 December 2026",
+      time: "6:30 PM IST",
+    };
+    const qrSeed = `DEMO|${ev.id}|${booking.booking_reference}|${(booking.seat_labels || []).join(",")}`;
+    const qrSvg = generateDemoQrSvg(qrSeed, 160);
+    const seatRows = (booking.seats || [])
+      .map(
+        (s) =>
+          `<tr><td style="padding:8px;border-bottom:1px solid #e2e8f0"><strong>${escapeHtml(s.label)}</strong></td><td style="padding:8px;border-bottom:1px solid #e2e8f0">${escapeHtml(s.section)}</td><td style="padding:8px;border-bottom:1px solid #e2e8f0;text-align:right">${formatINR(s.price)}</td></tr>`
+      )
+      .join("");
+
+    const docHtml = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<title>SeatFlow Demo Ticket — ${escapeHtml(booking.booking_reference)}</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f6f7fb; padding: 32px; color: #0f172a; }
+  .ticket { max-width: 720px; margin: 0 auto; background: #fff; border: 2px solid #c7d2fe; border-radius: 16px; overflow: hidden; }
+  .ribbon { background: #1e1b4b; color: #fef3c7; text-align: center; font-size: 12px; font-weight: 800; letter-spacing: 0.08em; padding: 10px; }
+  .grid { display: flex; flex-wrap: wrap; }
+  .main { flex: 1 1 420px; padding: 24px; }
+  .stub { width: 220px; border-left: 2px dashed #cbd5e1; background: #f8faff; padding: 20px; text-align: center; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
+  .meta { background: #f1f3f9; border-radius: 10px; padding: 12px; margin: 14px 0; font-size: 13px; line-height: 1.6; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .total { display: flex; justify-content: space-between; font-weight: 800; margin-top: 12px; font-size: 15px; }
+  small { color: #64748b; }
+</style>
+</head>
+<body>
+  <div class="ticket">
+    <div class="ribbon">DEMO DIGITAL TICKET — NOT A REAL ADMISSION CREDENTIAL</div>
+    <div class="grid">
+      <div class="main">
+        <div style="color:#5b46f6;font-weight:900;font-size:16px">SeatFlow</div>
+        <h1 style="margin:6px 0 4px;font-size:22px">${escapeHtml(ev.name)}</h1>
+        <div style="color:#475569;font-weight:600">${escapeHtml(ev.venue)}</div>
+        <div class="meta">
+          <strong>Concert Date:</strong> ${escapeHtml(ev.date)}<br/>
+          <strong>Showtime:</strong> ${escapeHtml(ev.time)}<br/>
+          <strong>Booking Reference:</strong> <code>${escapeHtml(booking.booking_reference)}</code><br/>
+          <strong>Booked on:</strong> ${escapeHtml(formatDateUtc(booking.created_at))}<br/>
+          <strong>Status:</strong> ${escapeHtml(booking.status)} (DEMO)
+        </div>
+        <table>${seatRows}</table>
+        <div class="total"><span>Total Paid (Demo)</span><span>${formatINR(booking.amount)}</span></div>
+      </div>
+      <div class="stub">
+        ${qrSvg}
+        <strong>Demo QR Code</strong>
+        <small>Simulated representation only. Not valid for real venue entry.</small>
+        <code>${escapeHtml(booking.booking_reference)}</code>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+
+    const blob = new Blob([docHtml], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `SeatFlow-Demo-Ticket-${booking.booking_reference}.html`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`Downloaded demo ticket ${booking.booking_reference}`, "success");
   }
 
   // -------------------- Countdown --------------------
@@ -639,6 +976,7 @@
         "success"
       );
       await loadSeats(true);
+      await Promise.all([loadAnalytics(true), loadActivity(true)]);
       updateCountdownUI();
     } finally {
       btn.textContent = "Hold Selected Seats";
@@ -763,6 +1101,9 @@
       document.getElementById("confirm-seats").textContent = (booking.seat_labels || []).join(", ");
       document.getElementById("confirm-amount").textContent = formatINR(booking.amount);
       document.getElementById("confirm-status").textContent = `${booking.status} (DEMO)`;
+      document.getElementById("confirm-event-date").textContent = state.event
+        ? `${state.event.date} • ${state.event.time}`
+        : "—";
       document.getElementById("confirm-date").textContent = formatDateUtc(booking.created_at);
       document.getElementById("confirm-message").textContent = res.data.message || "Your seats are confirmed!";
 
@@ -799,6 +1140,9 @@
     document.getElementById("btn-refresh-bookings").addEventListener("click", () => {
       loadBookings(false);
     });
+    document.getElementById("btn-refresh-activity").addEventListener("click", () => {
+      Promise.all([loadAnalytics(false), loadActivity(false)]);
+    });
 
     document.getElementById("btn-clear-selection").addEventListener("click", () => {
       state.selectedIds.clear();
@@ -814,6 +1158,12 @@
     document.getElementById("btn-cancel-modal").addEventListener("click", closeModal);
     document.getElementById("btn-confirm-payment").addEventListener("click", () => executeCheckout(false));
     document.getElementById("btn-test-duplicate").addEventListener("click", () => executeCheckout(true));
+    document.getElementById("btn-view-ticket").addEventListener("click", () => {
+      if (state.lastConfirmedBooking) {
+        closeModal();
+        openTicketModal(state.lastConfirmedBooking);
+      }
+    });
     document.getElementById("btn-success-done").addEventListener("click", closeModal);
     document.getElementById("btn-success-bookings").addEventListener("click", () => {
       closeModal();
@@ -822,6 +1172,15 @@
 
     document.getElementById("payment-modal").addEventListener("click", (e) => {
       if (e.target.id === "payment-modal") closeModal();
+    });
+
+    // Ticket modal controls
+    document.getElementById("btn-close-ticket-modal").addEventListener("click", closeTicketModal);
+    document.getElementById("btn-ticket-done").addEventListener("click", closeTicketModal);
+    document.getElementById("btn-print-ticket").addEventListener("click", () => window.print());
+    document.getElementById("btn-download-ticket").addEventListener("click", downloadDigitalTicket);
+    document.getElementById("ticket-modal").addEventListener("click", (e) => {
+      if (e.target.id === "ticket-modal") closeTicketModal();
     });
 
     // Account controls
@@ -869,6 +1228,8 @@
       if (document.hidden) return;
       loadSeats(true);
       loadCurrentHold(true);
+      loadAnalytics(true);
+      loadActivity(true);
     }, POLL_INTERVAL_MS);
 
     state.countdownTimer = setInterval(updateCountdownUI, 500);
