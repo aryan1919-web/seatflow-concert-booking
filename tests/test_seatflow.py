@@ -562,6 +562,168 @@ class SeatFlowEndToEndTests(unittest.TestCase):
         event_types_2 = {a["event_type"] for a in act2["activities"]}
         self.assertIn("HOLD_CANCELLED", event_types_2)
 
+    def test_14_paying_hold_protected_from_expiry_sweep(self) -> None:
+        [s1, s2] = self._get_available_seat_ids(2)
+        customer = "paying-grace-user"
+        status, hold = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds",
+            {"seat_ids": [s1], "customer_token": customer},
+        )
+        self.assertEqual(status, 201)
+        hold_token = hold["hold_token"]
+
+        # Simulate hold whose normal TTL expired, but payment started 5 seconds ago (inside 30s grace window)
+        past_expiry = "2020-01-01T00:00:00.000000Z"
+        recent_payment_start = db.utc_iso()
+        conn = db.get_connection(self.db_path)
+        try:
+            conn.execute(
+                "UPDATE seats SET held_until = ? WHERE hold_token = ?",
+                (past_expiry, hold_token),
+            )
+            conn.execute(
+                "UPDATE hold_records SET status = 'PAYING', expires_at = ?, payment_started_at = ? WHERE hold_token = ?",
+                (past_expiry, recent_payment_start, hold_token),
+            )
+        finally:
+            conn.close()
+
+        # Background sweeper must NOT release this PAYING hold
+        released = db.cleanup_expired_holds(self.db_path)
+        self.assertEqual(released, 0)
+
+        _, seats_after_sweep = http_json(self.base_url, "GET", "/api/seats")
+        by_id = {s["id"]: s for s in seats_after_sweep["seats"]}
+        self.assertEqual(by_id[s1]["status"], "HELD")
+
+        # Cannot cancel while payment is in flight
+        status, cancel_err = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds/cancel",
+            {"customer_token": customer, "hold_token": hold_token},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(cancel_err["code"], "PAYMENT_IN_PROGRESS")
+
+        # Checkout inside grace window still completes cleanly (201 PAID)
+        status, co = http_json(
+            self.base_url,
+            "POST",
+            "/api/checkout",
+            {"hold_token": hold_token, "customer_token": customer, "idempotency_key": "idem-grace-ok"},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(co["booking"]["status"], "PAID")
+
+        # Stale PAYING hold (payment_started_at > 30s ago) MUST be expired by sweeper
+        stale_customer = "paying-stale-user"
+        status, hold2 = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds",
+            {"seat_ids": [s2], "customer_token": stale_customer},
+        )
+        self.assertEqual(status, 201)
+        stale_token = hold2["hold_token"]
+        stale_start = "2020-01-01T00:00:00.000000Z"
+        conn = db.get_connection(self.db_path)
+        try:
+            conn.execute("UPDATE seats SET held_until = ? WHERE hold_token = ?", (past_expiry, stale_token))
+            conn.execute(
+                "UPDATE hold_records SET status = 'PAYING', expires_at = ?, payment_started_at = ? WHERE hold_token = ?",
+                (past_expiry, stale_start, stale_token),
+            )
+        finally:
+            conn.close()
+
+        released_stale = db.cleanup_expired_holds(self.db_path)
+        self.assertEqual(released_stale, 1)
+
+        _, seats_final = http_json(self.base_url, "GET", "/api/seats")
+        by_id_final = {s["id"]: s for s in seats_final["seats"]}
+        self.assertEqual(by_id_final[s2]["status"], "AVAILABLE")
+
+    def test_15_checkout_racing_with_expiry_sweep(self) -> None:
+        # Run 8 concurrent trials right at the expiry boundary
+        available = self._get_available_seat_ids(8)
+        for i, seat_id in enumerate(available):
+            customer = f"race-exp-cust-{i:02d}"
+            status, hold = http_json(
+                self.base_url,
+                "POST",
+                "/api/holds",
+                {"seat_ids": [seat_id], "customer_token": customer},
+            )
+            self.assertEqual(status, 201)
+            hold_token = hold["hold_token"]
+
+            # Put expiry just in the past so whichever transaction acquires BEGIN IMMEDIATE first wins cleanly
+            past_iso = "2020-01-01T00:00:00.000000Z" if i % 2 == 0 else db.utc_iso(db.utc_now())
+            if i % 2 == 1:
+                # Set expiry ~150ms in the future and pause briefly so checkout & sweep truly overlap
+                from datetime import timedelta
+                near_iso = db.utc_iso(db.utc_now() + timedelta(milliseconds=120))
+                conn = db.get_connection(self.db_path)
+                try:
+                    conn.execute("UPDATE seats SET held_until = ? WHERE hold_token = ?", (near_iso, hold_token))
+                    conn.execute("UPDATE hold_records SET expires_at = ? WHERE hold_token = ?", (near_iso, hold_token))
+                finally:
+                    conn.close()
+                time.sleep(0.115)
+            else:
+                conn = db.get_connection(self.db_path)
+                try:
+                    conn.execute("UPDATE seats SET held_until = ? WHERE hold_token = ?", (past_iso, hold_token))
+                    conn.execute("UPDATE hold_records SET expires_at = ? WHERE hold_token = ?", (past_iso, hold_token))
+                finally:
+                    conn.close()
+
+            barrier = threading.Barrier(2)
+
+            def do_checkout() -> tuple[int, dict]:
+                barrier.wait()
+                return http_json(
+                    self.base_url,
+                    "POST",
+                    "/api/checkout",
+                    {"hold_token": hold_token, "customer_token": customer, "idempotency_key": f"idem-race-{i}"},
+                )
+
+            def do_sweep() -> int:
+                barrier.wait()
+                return db.cleanup_expired_holds(self.db_path)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_co = pool.submit(do_checkout)
+                f_sw = pool.submit(do_sweep)
+                co_status, _ = f_co.result()
+                _ = f_sw.result()
+
+            self.assertIn(co_status, (201, 410))
+
+            conn = db.get_connection(self.db_path)
+            try:
+                seat_row = conn.execute("SELECT status, booking_id FROM seats WHERE id = ?", (seat_id,)).fetchone()
+                booking_cnt = conn.execute("SELECT COUNT(*) AS c FROM booking_items WHERE seat_id = ?", (seat_id,)).fetchone()["c"]
+                rejected_logs = conn.execute(
+                    "SELECT COUNT(*) AS c FROM activity_logs WHERE event_type = 'CHECKOUT_EXPIRED_REJECTED' AND reference_token = ?",
+                    (hold_token[-10:],),
+                ).fetchone()["c"]
+            finally:
+                conn.close()
+
+            if co_status == 201:
+                self.assertEqual(seat_row["status"], "SOLD")
+                self.assertEqual(booking_cnt, 1)
+                self.assertEqual(rejected_logs, 0)
+            else:
+                self.assertEqual(seat_row["status"], "AVAILABLE")
+                self.assertEqual(booking_cnt, 0)
+                self.assertEqual(rejected_logs, 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

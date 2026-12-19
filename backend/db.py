@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS hold_records (
     hold_token TEXT PRIMARY KEY,
     customer_token TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('ACTIVE', 'EXPIRED', 'CANCELLED', 'COMPLETED')),
+    status TEXT NOT NULL CHECK(status IN ('ACTIVE', 'PAYING', 'EXPIRED', 'CANCELLED', 'COMPLETED')),
+    payment_started_at TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -97,7 +98,8 @@ CREATE TABLE IF NOT EXISTS activity_logs (
         'HOLD_CANCELLED',
         'HOLD_EXPIRED',
         'BOOKING_CONFIRMED',
-        'PAYMENT_DEMO_COMPLETED'
+        'PAYMENT_DEMO_COMPLETED',
+        'CHECKOUT_EXPIRED_REJECTED'
     )),
     message TEXT NOT NULL,
     reference_token TEXT,
@@ -148,10 +150,93 @@ def log_activity_in_tx(
     )
 
 
+def _migrate_schema_if_needed(conn: sqlite3.Connection) -> None:
+    """Upgrade existing SQLite tables in-place without losing any records."""
+    hr_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'hold_records'"
+    ).fetchone()
+    if hr_row and hr_row["sql"] and ("'PAYING'" not in hr_row["sql"] or "payment_started_at" not in hr_row["sql"]):
+        cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(hold_records)").fetchall()
+        }
+        pay_col_expr = "payment_started_at" if "payment_started_at" in cols else "NULL"
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE hold_records_new (
+                    hold_token TEXT PRIMARY KEY,
+                    customer_token TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('ACTIVE', 'PAYING', 'EXPIRED', 'CANCELLED', 'COMPLETED')),
+                    payment_started_at TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                INSERT INTO hold_records_new (hold_token, customer_token, expires_at, status, payment_started_at, created_at)
+                SELECT hold_token, customer_token, expires_at, status, {pay_col_expr}, created_at
+                FROM hold_records
+                """
+            )
+            conn.execute("DROP TABLE hold_records")
+            conn.execute("ALTER TABLE hold_records_new RENAME TO hold_records")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_hold_records_customer_status ON hold_records(customer_token, status)"
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    al_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'activity_logs'"
+    ).fetchone()
+    if al_row and al_row["sql"] and "'CHECKOUT_EXPIRED_REJECTED'" not in al_row["sql"]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE activity_logs_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL CHECK(event_type IN (
+                        'HOLD_CREATED',
+                        'HOLD_CANCELLED',
+                        'HOLD_EXPIRED',
+                        'BOOKING_CONFIRMED',
+                        'PAYMENT_DEMO_COMPLETED',
+                        'CHECKOUT_EXPIRED_REJECTED'
+                    )),
+                    message TEXT NOT NULL,
+                    reference_token TEXT,
+                    customer_label TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO activity_logs_new (id, event_type, message, reference_token, customer_label, created_at)
+                SELECT id, event_type, message, reference_token, customer_label, created_at
+                FROM activity_logs
+                """
+            )
+            conn.execute("DROP TABLE activity_logs")
+            conn.execute("ALTER TABLE activity_logs_new RENAME TO activity_logs")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(id DESC)")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
 def init_db(db_path: Optional[Path] = None, seed_demo_sold: bool = True) -> None:
     conn = get_connection(db_path)
     try:
         conn.executescript(SCHEMA_SQL)
+        _migrate_schema_if_needed(conn)
         conn.execute("BEGIN IMMEDIATE")
         try:
             existing = conn.execute(
@@ -257,20 +342,37 @@ def _seed_initial_sold_seats(conn: sqlite3.Connection) -> None:
     )
 
 
+def payment_grace_cutoff_iso(now_iso: Optional[str] = None) -> str:
+    """Return UTC ISO timestamp before which a PAYING hold is considered abandoned."""
+    base_dt = parse_utc(now_iso) if now_iso is not None else utc_now()
+    return utc_iso(base_dt - timedelta(seconds=config.PAYMENT_IN_FLIGHT_GRACE_SECONDS))
+
+
 def expire_holds_in_tx(conn: sqlite3.Connection, now_iso: Optional[str] = None) -> int:
     """Release expired HELD seats inside an active write transaction.
 
-    Never touches SOLD seats.
+    Never touches SOLD seats, and protects holds marked PAYING whose payment_started_at
+    is within the last PAYMENT_IN_FLIGHT_GRACE_SECONDS (default 30s).
     """
     current_iso = now_iso if now_iso is not None else utc_iso()
+    grace_cutoff = payment_grace_cutoff_iso(current_iso)
+
     expired_seat_rows = conn.execute(
         """
-        SELECT hold_token, row_label, seat_number
-        FROM seats
-        WHERE status = 'HELD' AND held_until IS NOT NULL AND held_until <= ?
-        ORDER BY row_label, seat_number
+        SELECT s.hold_token, s.row_label, s.seat_number
+        FROM seats s
+        LEFT JOIN hold_records h ON h.hold_token = s.hold_token
+        WHERE s.status = 'HELD'
+          AND s.held_until IS NOT NULL
+          AND s.held_until <= ?
+          AND NOT (
+              h.status = 'PAYING'
+              AND h.payment_started_at IS NOT NULL
+              AND h.payment_started_at > ?
+          )
+        ORDER BY s.row_label, s.seat_number
         """,
-        (current_iso,),
+        (current_iso, grace_cutoff),
     ).fetchall()
 
     seats_by_token: dict[str, list[str]] = {}
@@ -283,9 +385,21 @@ def expire_holds_in_tx(conn: sqlite3.Connection, now_iso: Optional[str] = None) 
         """
         UPDATE seats
         SET status = 'AVAILABLE', hold_token = NULL, held_until = NULL
-        WHERE status = 'HELD' AND held_until IS NOT NULL AND held_until <= ?
+        WHERE status = 'HELD'
+          AND held_until IS NOT NULL
+          AND held_until <= ?
+          AND (
+              hold_token IS NULL
+              OR NOT EXISTS (
+                  SELECT 1 FROM hold_records h
+                  WHERE h.hold_token = seats.hold_token
+                    AND h.status = 'PAYING'
+                    AND h.payment_started_at IS NOT NULL
+                    AND h.payment_started_at > ?
+              )
+          )
         """,
-        (current_iso,),
+        (current_iso, grace_cutoff),
     )
     released_count = cur.rowcount
 
@@ -298,9 +412,13 @@ def expire_holds_in_tx(conn: sqlite3.Connection, now_iso: Optional[str] = None) 
             """
             UPDATE hold_records
             SET status = 'EXPIRED'
-            WHERE hold_token = ? AND status = 'ACTIVE'
+            WHERE hold_token = ?
+              AND (
+                  status = 'ACTIVE'
+                  OR (status = 'PAYING' AND (payment_started_at IS NULL OR payment_started_at <= ?))
+              )
             """,
-            (token,),
+            (token, grace_cutoff),
         )
         cust_tok = hr["customer_token"] if hr else None
         seat_summary = ", ".join(labels)
@@ -317,9 +435,12 @@ def expire_holds_in_tx(conn: sqlite3.Connection, now_iso: Optional[str] = None) 
         """
         UPDATE hold_records
         SET status = 'EXPIRED'
-        WHERE status = 'ACTIVE' AND expires_at <= ?
+        WHERE (
+            (status = 'ACTIVE' AND expires_at <= ?)
+            OR (status = 'PAYING' AND expires_at <= ? AND (payment_started_at IS NULL OR payment_started_at <= ?))
+        )
         """,
-        (current_iso,),
+        (current_iso, current_iso, grace_cutoff),
     )
     return released_count
 

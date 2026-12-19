@@ -10,7 +10,14 @@ from pathlib import Path
 from typing import Any, Optional
 
 from backend import config
-from backend.db import expire_holds_in_tx, get_connection, log_activity_in_tx, utc_iso, utc_now
+from backend.db import (
+    expire_holds_in_tx,
+    get_connection,
+    log_activity_in_tx,
+    payment_grace_cutoff_iso,
+    utc_iso,
+    utc_now,
+)
 
 TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{4,128}$")
 
@@ -148,12 +155,17 @@ def get_seats(customer_token: Optional[str] = None, db_path: Optional[Path] = No
 
             my_hold_tokens: set[str] = set()
             if cleaned_customer:
+                grace_cutoff = payment_grace_cutoff_iso(now_iso)
                 hold_rows = conn.execute(
                     """
                     SELECT hold_token FROM hold_records
-                    WHERE customer_token = ? AND status = 'ACTIVE' AND expires_at > ?
+                    WHERE customer_token = ?
+                      AND (
+                          (status = 'ACTIVE' AND expires_at > ?)
+                          OR (status = 'PAYING' AND payment_started_at IS NOT NULL AND payment_started_at > ?)
+                      )
                     """,
-                    (cleaned_customer, now_iso),
+                    (cleaned_customer, now_iso, grace_cutoff),
                 ).fetchall()
                 my_hold_tokens = {r["hold_token"] for r in hold_rows}
 
@@ -275,21 +287,26 @@ def create_hold(
             # a new set cleanly after cancelling, or replace cleanly? Wait: if a user selects
             # 2 seats, clicks Hold, then wants to add/change, we show their active hold panel
             # with Cancel Hold and Proceed to Payment. Keeping one active hold per user is super clean.
+            grace_cutoff = payment_grace_cutoff_iso(now_iso)
             existing_hold = conn.execute(
                 """
-                SELECT hold_token FROM hold_records
-                WHERE customer_token = ? AND status = 'ACTIVE' AND expires_at > ?
+                SELECT hold_token, status FROM hold_records
+                WHERE customer_token = ?
+                  AND (
+                      (status = 'ACTIVE' AND expires_at > ?)
+                      OR (status = 'PAYING' AND payment_started_at IS NOT NULL AND payment_started_at > ?)
+                  )
                 LIMIT 1
                 """,
-                (customer, now_iso),
+                (customer, now_iso, grace_cutoff),
             ).fetchone()
             if existing_hold:
                 conn.execute("ROLLBACK")
                 raise ServiceError(
                     409,
-                    "You already have an active seat hold. Complete payment or cancel it before holding new seats.",
+                    "You already have an active seat hold. Only one active hold is allowed per customer — complete payment or cancel it before holding new seats.",
                     "ACTIVE_HOLD_EXISTS",
-                    {"active_hold_token": existing_hold["hold_token"]},
+                    {"active_hold_token": existing_hold["hold_token"], "status": existing_hold["status"]},
                 )
 
             hold_token = f"hold-{uuid.uuid4().hex}"
@@ -373,15 +390,20 @@ def get_current_hold(customer_token: Any, db_path: Optional[Path] = None) -> dic
             now_iso = utc_iso()
             expire_holds_in_tx(conn, now_iso)
 
+            grace_cutoff = payment_grace_cutoff_iso(now_iso)
             hold_row = conn.execute(
                 """
-                SELECT hold_token, customer_token, expires_at, status, created_at
+                SELECT hold_token, customer_token, expires_at, status, payment_started_at, created_at
                 FROM hold_records
-                WHERE customer_token = ? AND status = 'ACTIVE' AND expires_at > ?
+                WHERE customer_token = ?
+                  AND (
+                      (status = 'ACTIVE' AND expires_at > ?)
+                      OR (status = 'PAYING' AND payment_started_at IS NOT NULL AND payment_started_at > ?)
+                  )
                 ORDER BY created_at DESC
                 LIMIT 1
                 """,
-                (customer, now_iso),
+                (customer, now_iso, grace_cutoff),
             ).fetchone()
 
             if not hold_row:
@@ -392,19 +414,31 @@ def get_current_hold(customer_token: Any, db_path: Optional[Path] = None) -> dic
                 }
 
             hold_token = hold_row["hold_token"]
-            seat_rows = conn.execute(
-                """
-                SELECT id, event_id, section, row_label, seat_number, price, status, hold_token, held_until
-                FROM seats
-                WHERE hold_token = ? AND status = 'HELD' AND held_until > ?
-                ORDER BY row_label, seat_number
-                """,
-                (hold_token, now_iso),
-            ).fetchall()
+            is_paying = hold_row["status"] == "PAYING"
+            if is_paying:
+                seat_rows = conn.execute(
+                    """
+                    SELECT id, event_id, section, row_label, seat_number, price, status, hold_token, held_until
+                    FROM seats
+                    WHERE hold_token = ? AND status = 'HELD'
+                    ORDER BY row_label, seat_number
+                    """,
+                    (hold_token,),
+                ).fetchall()
+            else:
+                seat_rows = conn.execute(
+                    """
+                    SELECT id, event_id, section, row_label, seat_number, price, status, hold_token, held_until
+                    FROM seats
+                    WHERE hold_token = ? AND status = 'HELD' AND held_until > ?
+                    ORDER BY row_label, seat_number
+                    """,
+                    (hold_token, now_iso),
+                ).fetchall()
 
             if not seat_rows:
                 conn.execute(
-                    "UPDATE hold_records SET status = 'EXPIRED' WHERE hold_token = ? AND status = 'ACTIVE'",
+                    "UPDATE hold_records SET status = 'EXPIRED' WHERE hold_token = ? AND status IN ('ACTIVE', 'PAYING')",
                     (hold_token,),
                 )
                 conn.execute("COMMIT")
@@ -424,6 +458,8 @@ def get_current_hold(customer_token: Any, db_path: Optional[Path] = None) -> dic
             "hold": {
                 "hold_token": hold_token,
                 "customer_token": customer,
+                "status": hold_row["status"],
+                "payment_started_at": hold_row["payment_started_at"],
                 "held_until": hold_row["expires_at"],
                 "created_at": hold_row["created_at"],
                 "seats": seats_out,
@@ -464,6 +500,9 @@ def cancel_hold(
                 if hold_row["status"] == "COMPLETED":
                     conn.execute("ROLLBACK")
                     raise ServiceError(409, "This hold has already been paid and converted to a booking.", "HOLD_ALREADY_PAID")
+                if hold_row["status"] == "PAYING":
+                    conn.execute("ROLLBACK")
+                    raise ServiceError(409, "Payment is currently in progress for this hold and cannot be cancelled right now.", "PAYMENT_IN_PROGRESS")
                 if hold_row["status"] != "ACTIVE":
                     conn.execute("COMMIT")
                     return {
@@ -633,16 +672,24 @@ def checkout(
                 conn.execute("ROLLBACK")
                 raise ServiceError(409, "You do not own this hold.", "HOLD_NOT_OWNED")
 
-            # 3. Expire outdated holds (this commits cleanly if the target hold expired).
+            # 3. Expire outdated holds (respects PAYING grace window; commits cleanly if expired).
             expire_holds_in_tx(conn, now_iso)
+            grace_cutoff = payment_grace_cutoff_iso(now_iso)
 
             # Re-read hold record after expiration sweep.
             hold_row = conn.execute(
-                "SELECT hold_token, customer_token, expires_at, status FROM hold_records WHERE hold_token = ?",
+                "SELECT hold_token, customer_token, expires_at, status, payment_started_at FROM hold_records WHERE hold_token = ?",
                 (cleaned_hold,),
             ).fetchone()
 
-            if hold_row["status"] == "EXPIRED" or hold_row["expires_at"] <= now_iso:
+            is_paying_within_grace = (
+                hold_row["status"] == "PAYING"
+                and hold_row["payment_started_at"] is not None
+                and hold_row["payment_started_at"] > grace_cutoff
+            )
+
+            if hold_row["status"] == "EXPIRED" or (not is_paying_within_grace and hold_row["expires_at"] <= now_iso):
+                # Release only if still HELD (never releases twice or touches SOLD seats).
                 conn.execute(
                     """
                     UPDATE seats
@@ -652,13 +699,21 @@ def checkout(
                     (cleaned_hold,),
                 )
                 conn.execute(
-                    "UPDATE hold_records SET status = 'EXPIRED' WHERE hold_token = ? AND status = 'ACTIVE'",
+                    "UPDATE hold_records SET status = 'EXPIRED' WHERE hold_token = ? AND status IN ('ACTIVE', 'PAYING')",
                     (cleaned_hold,),
+                )
+                log_activity_in_tx(
+                    conn,
+                    "CHECKOUT_EXPIRED_REJECTED",
+                    f"Late checkout rejected (HTTP 410) for expired hold {cleaned_hold[-10:]}. Customer must NOT be charged.",
+                    reference_token=cleaned_hold[-10:],
+                    customer_token=customer,
+                    created_at=now_iso,
                 )
                 conn.execute("COMMIT")
                 raise ServiceError(
                     410,
-                    "Your seat hold has expired. The seats have been released back on sale.",
+                    "Your seat hold has expired. You have NOT been charged, and the seats have been released back on sale.",
                     "HOLD_EXPIRED",
                 )
 
@@ -666,9 +721,19 @@ def checkout(
                 conn.execute("ROLLBACK")
                 raise ServiceError(410, "This hold was cancelled before payment.", "HOLD_CANCELLED")
 
-            if hold_row["status"] != "ACTIVE":
+            if hold_row["status"] not in ("ACTIVE", "PAYING"):
                 conn.execute("ROLLBACK")
                 raise ServiceError(409, f"Hold is not active (status: {hold_row['status']}).", "HOLD_INVALID")
+
+            # Mark hold as PAYING with payment_started_at before finalizing booking
+            conn.execute(
+                """
+                UPDATE hold_records
+                SET status = 'PAYING', payment_started_at = COALESCE(payment_started_at, ?)
+                WHERE hold_token = ? AND status IN ('ACTIVE', 'PAYING')
+                """,
+                (now_iso, cleaned_hold),
+            )
 
             # 4. Validate all seats associated with the hold.
             seat_rows = conn.execute(
@@ -682,8 +747,20 @@ def checkout(
             ).fetchall()
 
             if not seat_rows:
-                conn.execute("ROLLBACK")
-                raise ServiceError(410, "No held seats remain for this hold token.", "HOLD_EXPIRED")
+                conn.execute(
+                    "UPDATE hold_records SET status = 'EXPIRED' WHERE hold_token = ? AND status IN ('ACTIVE', 'PAYING')",
+                    (cleaned_hold,),
+                )
+                log_activity_in_tx(
+                    conn,
+                    "CHECKOUT_EXPIRED_REJECTED",
+                    f"Checkout rejected (HTTP 410) — no held seats remained for hold {cleaned_hold[-10:]}. Customer must NOT be charged.",
+                    reference_token=cleaned_hold[-10:],
+                    customer_token=customer,
+                    created_at=now_iso,
+                )
+                conn.execute("COMMIT")
+                raise ServiceError(410, "No held seats remain for this hold token. You have NOT been charged.", "HOLD_EXPIRED")
 
             for s in seat_rows:
                 if s["status"] != "HELD":
@@ -693,9 +770,29 @@ def checkout(
                         f"Seat {_format_seat_label(s['row_label'], s['seat_number'])} is no longer held.",
                         "SEAT_STATE_INVALID",
                     )
-                if not s["held_until"] or s["held_until"] <= now_iso:
-                    conn.execute("ROLLBACK")
-                    raise ServiceError(410, "Your seat hold has expired.", "HOLD_EXPIRED")
+                if not is_paying_within_grace and (not s["held_until"] or s["held_until"] <= now_iso):
+                    conn.execute(
+                        "UPDATE hold_records SET status = 'EXPIRED' WHERE hold_token = ? AND status IN ('ACTIVE', 'PAYING')",
+                        (cleaned_hold,),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE seats
+                        SET status = 'AVAILABLE', hold_token = NULL, held_until = NULL
+                        WHERE hold_token = ? AND status = 'HELD'
+                        """,
+                        (cleaned_hold,),
+                    )
+                    log_activity_in_tx(
+                        conn,
+                        "CHECKOUT_EXPIRED_REJECTED",
+                        f"Late checkout rejected (HTTP 410) for expired seat hold {cleaned_hold[-10:]}. Customer must NOT be charged.",
+                        reference_token=cleaned_hold[-10:],
+                        customer_token=customer,
+                        created_at=now_iso,
+                    )
+                    conn.execute("COMMIT")
+                    raise ServiceError(410, "Your seat hold has expired. You have NOT been charged.", "HOLD_EXPIRED")
 
             # 5. Create booking & transition seats atomically HELD -> SOLD.
             total_amount = sum(int(s["price"]) for s in seat_rows)

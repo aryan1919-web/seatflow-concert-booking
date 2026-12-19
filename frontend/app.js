@@ -381,6 +381,7 @@
       HOLD_EXPIRED: "Hold Expired",
       PAYMENT_DEMO_COMPLETED: "Demo Payment",
       BOOKING_CONFIRMED: "Booking Confirmed",
+      CHECKOUT_EXPIRED_REJECTED: "Late Checkout Blocked",
     };
     return map[eventType] || eventType;
   }

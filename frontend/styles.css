@@ -1774,6 +1774,7 @@ code {
 .badge-HOLD_EXPIRED { background: var(--warning-bg); color: var(--warning); }
 .badge-PAYMENT_DEMO_COMPLETED { background: #e0f2fe; color: #0369a1; }
 .badge-BOOKING_CONFIRMED { background: var(--success-bg); color: var(--success); }
+.badge-CHECKOUT_EXPIRED_REJECTED { background: var(--danger-bg); color: var(--danger); }
 
 .activity-time {
   font-size: 0.7rem;
