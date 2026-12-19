@@ -724,6 +724,74 @@ class SeatFlowEndToEndTests(unittest.TestCase):
                 self.assertEqual(booking_cnt, 0)
                 self.assertEqual(rejected_logs, 1)
 
+    def test_16_one_active_hold_per_customer_anti_hoarding(self) -> None:
+        [s1, s2] = self._get_available_seat_ids(2)
+        hoarder = "anti-hoard-cust-1"
+
+        status, hold1 = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds",
+            {"seat_ids": [s1], "customer_token": hoarder},
+        )
+        self.assertEqual(status, 201)
+        self.assertIn("hold_token", hold1)
+
+        # Second active hold from the same customer MUST be rejected with 409
+        status, err = http_json(
+            self.base_url,
+            "POST",
+            "/api/holds",
+            {"seat_ids": [s2], "customer_token": hoarder},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(err["code"], "ACTIVE_HOLD_EXISTS")
+        self.assertIn("one active hold", err["error"].lower())
+
+        # Seat 2 must remain AVAILABLE
+        _, seats_after = http_json(self.base_url, "GET", "/api/seats")
+        by_id = {s["id"]: s for s in seats_after["seats"]}
+        self.assertEqual(by_id[s2]["status"], "AVAILABLE")
+
+    def test_17_rate_limit_per_customer_token(self) -> None:
+        [s1] = self._get_available_seat_ids(1)
+        spammer = "rate-limit-cust-01"
+        statuses = []
+        last_body: dict = {}
+        for _ in range(21):
+            code, body = http_json(
+                self.base_url,
+                "POST",
+                "/api/holds",
+                {"seat_ids": [s1], "customer_token": spammer},
+            )
+            statuses.append(code)
+            last_body = body
+
+        self.assertNotIn(429, statuses[:20])
+        self.assertEqual(statuses[20], 429)
+        self.assertEqual(last_body["code"], "RATE_LIMITED")
+        self.assertEqual(last_body["details"]["scope"], "customer")
+
+    def test_18_rate_limit_per_ip(self) -> None:
+        [s1] = self._get_available_seat_ids(1)
+        statuses = []
+        last_body: dict = {}
+        for i in range(21):
+            code, body = http_json(
+                self.base_url,
+                "POST",
+                "/api/holds",
+                {"seat_ids": [s1], "customer_token": f"ip-limit-user-{i:02d}"},
+            )
+            statuses.append(code)
+            last_body = body
+
+        self.assertNotIn(429, statuses[:20])
+        self.assertEqual(statuses[20], 429)
+        self.assertEqual(last_body["code"], "RATE_LIMITED")
+        self.assertEqual(last_body["details"]["scope"], "ip")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

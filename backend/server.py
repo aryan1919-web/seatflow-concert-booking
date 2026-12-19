@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import mimetypes
 import threading
+import time
 import traceback
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
@@ -22,6 +25,40 @@ logging.basicConfig(
 logger = logging.getLogger("seatflow")
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MB
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter."""
+
+    def __init__(self, max_requests: int, window_seconds: float):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def allow(self, key: str) -> tuple[bool, int]:
+        """Record a request for `key`. Returns (allowed, retry_after_seconds)."""
+        if self.max_requests <= 0 or self.window_seconds <= 0:
+            return True, 0
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._buckets[key] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                retry_after = max(1, math.ceil(self.window_seconds - (now - bucket[0])))
+                return False, retry_after
+            bucket.append(now)
+            # Occasional cleanup of stale empty buckets
+            if len(self._buckets) > 4096:
+                stale_keys = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+                for sk in stale_keys:
+                    self._buckets.pop(sk, None)
+            return True, 0
 
 
 class ExpiryWorker(threading.Thread):
@@ -51,17 +88,22 @@ class SeatFlowHandler(BaseHTTPRequestHandler):
     server_version = "SeatFlow/1.0"
     db_path: Optional[Path] = None
     frontend_dir: Path = config.FRONTEND_DIR
+    customer_hold_limiter: Optional[SlidingWindowRateLimiter] = None
+    ip_hold_limiter: Optional[SlidingWindowRateLimiter] = None
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         logger.info("%s - %s", self.address_string(), format % args)
 
-    def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+    def _send_json(self, status_code: int, payload: dict[str, Any], extra_headers: Optional[dict[str, str]] = None) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -71,11 +113,12 @@ class SeatFlowHandler(BaseHTTPRequestHandler):
         message: str,
         code: str = "ERROR",
         details: Optional[dict[str, Any]] = None,
+        extra_headers: Optional[dict[str, str]] = None,
     ) -> None:
         payload: dict[str, Any] = {"error": message, "code": code}
         if details:
             payload["details"] = details
-        self._send_json(status_code, payload)
+        self._send_json(status_code, payload, extra_headers=extra_headers)
 
     def _read_json_body(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
@@ -193,6 +236,32 @@ class SeatFlowHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             if path == "/api/holds":
                 token = self._get_customer_token_from_request(query, body)
+                client_ip = self.client_address[0] if self.client_address else "unknown"
+
+                if isinstance(token, str) and token.strip() and self.customer_hold_limiter is not None:
+                    allowed, retry_after = self.customer_hold_limiter.allow(f"cust:{token.strip()}")
+                    if not allowed:
+                        self._send_error_json(
+                            429,
+                            f"Too many hold requests for this customer. Please retry in {retry_after}s.",
+                            "RATE_LIMITED",
+                            {"scope": "customer", "retry_after_seconds": retry_after},
+                            extra_headers={"Retry-After": str(retry_after)},
+                        )
+                        return
+
+                if self.ip_hold_limiter is not None:
+                    allowed, retry_after = self.ip_hold_limiter.allow(f"ip:{client_ip}")
+                    if not allowed:
+                        self._send_error_json(
+                            429,
+                            f"Too many hold requests from this IP address. Please retry in {retry_after}s.",
+                            "RATE_LIMITED",
+                            {"scope": "ip", "retry_after_seconds": retry_after},
+                            extra_headers={"Retry-After": str(retry_after)},
+                        )
+                        return
+
                 result = service.create_hold(body.get("seat_ids"), token, self.db_path)
                 self._send_json(201, result)
             elif path == "/api/holds/cancel":
@@ -224,15 +293,24 @@ def create_server(
     db_path: Optional[Path] = None,
     seed_demo_sold: bool = True,
     cleanup_interval: Optional[float] = None,
+    rate_limit_customer_max: Optional[int] = None,
+    rate_limit_ip_max: Optional[int] = None,
+    rate_limit_window_seconds: Optional[float] = None,
 ) -> tuple[ThreadingHTTPServer, ExpiryWorker]:
     target_db = Path(db_path) if db_path is not None else config.DB_PATH
     init_db(target_db, seed_demo_sold=seed_demo_sold)
+
+    win = rate_limit_window_seconds if rate_limit_window_seconds is not None else config.RATE_LIMIT_HOLDS_WINDOW_SECONDS
+    cust_max = rate_limit_customer_max if rate_limit_customer_max is not None else config.RATE_LIMIT_HOLDS_MAX
+    ip_max = rate_limit_ip_max if rate_limit_ip_max is not None else config.RATE_LIMIT_IP_MAX
 
     class BoundHandler(SeatFlowHandler):
         pass
 
     BoundHandler.db_path = target_db
     BoundHandler.frontend_dir = config.FRONTEND_DIR
+    BoundHandler.customer_hold_limiter = SlidingWindowRateLimiter(cust_max, win) if cust_max > 0 else None
+    BoundHandler.ip_hold_limiter = SlidingWindowRateLimiter(ip_max, win) if ip_max > 0 else None
 
     httpd = ThreadingHTTPServer((host, port), BoundHandler)
     httpd.daemon_threads = True
